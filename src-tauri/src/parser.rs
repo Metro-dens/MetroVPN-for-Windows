@@ -573,20 +573,28 @@ pub fn parse_xray_json(raw: &str) -> Result<ServerNode, String> {
         .trim()
         .to_lowercase();
 
-    let vnext = target_outbound
-        .get("settings")
+    let settings = target_outbound.get("settings");
+    let vnext = settings
         .and_then(|s| s.get("vnext"))
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first());
+    let server = settings
+        .and_then(|s| s.get("servers"))
         .and_then(|v| v.as_array())
         .and_then(|arr| arr.first());
 
     let address = vnext
         .and_then(|v| v["address"].as_str())
+        .or_else(|| server.and_then(|s| s["address"].as_str()))
+        .or_else(|| settings.and_then(|s| s["address"].as_str()))
         .or_else(|| target_outbound["address"].as_str())
         .or_else(|| obj["address"].as_str())
         .unwrap_or("edge.metrovpn.io")
         .to_string();
     let port = vnext
         .and_then(|v| v["port"].as_u64())
+        .or_else(|| server.and_then(|s| s["port"].as_u64()))
+        .or_else(|| settings.and_then(|s| s["port"].as_u64()))
         .or_else(|| target_outbound["port"].as_u64())
         .unwrap_or(443) as u16;
     let user = vnext
@@ -595,10 +603,16 @@ pub fn parse_xray_json(raw: &str) -> Result<ServerNode, String> {
         .and_then(|arr| arr.first());
     let uuid = user
         .and_then(|u| u["id"].as_str())
+        .or_else(|| server.and_then(|s| s["password"].as_str()))
+        .or_else(|| settings.and_then(|s| s["id"].as_str()))
+        .or_else(|| settings.and_then(|s| s["password"].as_str()))
         .or_else(|| obj["uuid"].as_str())
         .unwrap_or("")
         .to_string();
-    let flow = user.and_then(|u| u["flow"].as_str()).map(String::from);
+    let flow = user
+        .and_then(|u| u["flow"].as_str())
+        .or_else(|| settings.and_then(|s| s["flow"].as_str()))
+        .map(String::from);
 
     let tls_settings = stream.and_then(|s| s.get("tlsSettings"));
     let reality_settings = stream.and_then(|s| s.get("realitySettings"));

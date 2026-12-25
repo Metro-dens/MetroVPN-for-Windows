@@ -1,6 +1,6 @@
 # MetroVPN for Windows
 
-Native Windows 10/11 desktop client for **Metro Dens**, built with **React + Vite + Tailwind CSS + Framer Motion + Tauri v2 (Rust) + Xray-core (`v26.11.9`) + Wintun (`tun2socks`)**.
+Native Windows 10/11 desktop client for **Metro Dens**, built with **React + Vite + Tailwind CSS + Framer Motion + Tauri v2 (Rust) + Xray-core (`v26.12.22`) + Wintun (`tun2socks`)**.
 
 ## Download & Install (Windows x64)
 
@@ -8,8 +8,8 @@ Download the latest release from [GitHub Releases](https://github.com/Metro-dens
 
 | File | Description |
 | :--- | :--- |
-| `Metrovpn_2.7.7_x64-setup.exe` | **Recommended Installer (NSIS)** — Installs Start Menu/Desktop shortcuts, WebView2 runtime check, license notices, and clean uninstaller. |
-| `Metrovpn_2.7.7_x64_en-US.msi` | **MSI Enterprise Installer (WiX)** — Standard Windows Installer package. |
+| `Metrovpn_2.7.8_x64-setup.exe` | **Recommended Installer (NSIS)** — Installs Start Menu/Desktop shortcuts, WebView2 runtime check, license notices, and clean uninstaller. |
+| `Metrovpn_2.7.8_x64_en-US.msi` | **MSI Enterprise Installer (WiX)** — Standard Windows Installer package. |
 | `Metrovpn-standalone-x64.exe` | **Single-File Portable EXE** — Zero-install executable that extracts `xray.exe`, `tun2socks.exe`, `wintun.dll`, `geoip.dat`, and `geosite.dat` to `%AppData%\site.metrodens.metrovpn\core\` on first launch. |
 | `Metrovpn-windows-x64-portable.zip` | **Portable Folder Archive** — Unzip anywhere and run `Metrovpn.exe`. |
 | `SHA256SUMS.txt` | **Checksums** — Verify file integrity with `Get-FileHash <file> -Algorithm SHA256`. |
@@ -59,7 +59,7 @@ npm run tauri build
 
 This application bundles unmodified standalone third-party binaries and open-source libraries under their respective licenses — see **[THIRD-PARTY-LICENSES.md](THIRD-PARTY-LICENSES.md)** and the [`licenses/`](licenses/) directory for full license texts, attributions, and source code links:
 
-- **Xray-core (`v26.11.9`)** — [MPL-2.0](licenses/MPL-2.0.txt) ([XTLS/Xray-core](https://github.com/XTLS/Xray-core))
+- **Xray-core (`v26.12.22`)** — [MPL-2.0](licenses/MPL-2.0.txt) ([XTLS/Xray-core](https://github.com/XTLS/Xray-core))
 - **tun2socks (`v2.7.0`)** — [GPL-3.0](licenses/GPL-3.0.txt) ([xjasonlyu/tun2socks](https://github.com/xjasonlyu/tun2socks/releases/tag/v2.7.0), shipped unmodified as a separate external CLI executable)
 - **Wintun (`wintun.dll`)** — WireGuard LLC Prebuilt Binary License / [GPL-2.0](licenses/GPL-2.0.txt) ([wintun.net](https://www.wintun.net/) / [git.zx2c4.com/wintun](https://git.zx2c4.com/wintun))
 - **v2fly GeoIP & GeoSite** — CC-BY-SA-4.0 (includes GeoLite2 data created by [MaxMind](https://www.maxmind.com)) & MIT

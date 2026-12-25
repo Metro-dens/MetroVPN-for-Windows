@@ -57,6 +57,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path src-tauri/Cargo.toml
+
       - name: Build Tauri Windows installers (NSIS .exe + WiX .msi)
         uses: tauri-apps/tauri-action@v0
         env:
@@ -67,7 +70,7 @@ jobs:
           releaseBody: |
             ## Metrovpn Desktop for Windows 10/11 (x64)
 
-            Powered by **Xray-core `v26.11.9`** (MPL-2.0) and **Wintun (`tun2socks v2.7.0`, GPL-3.0)**.
+            Powered by **Xray-core `v26.12.22`** (MPL-2.0) and **Wintun (`tun2socks v2.7.0`, GPL-3.0)**.
 
             ### Downloads
             - **`Metrovpn_*_x64-setup.exe`** — Recommended NSIS Windows Installer (desktop/Start Menu shortcuts, WebView2 runtime check, license agreement, clean uninstaller).
@@ -76,11 +79,10 @@ jobs:
             - **`Metrovpn-windows-x64-portable.zip`** — Portable folder archive with all binaries and third-party license notices side-by-side.
             - **`SHA256SUMS.txt`** — SHA-256 verification checksums (`Get-FileHash <file> -Algorithm SHA256`).
 
-            ### What's New in v2.7.7
-            - **Fixed Windows Auto-Updater (NSIS, MSI & Standalone EXE):** Overhauled `check_github_update` and `download_and_install_update` with parallel GitHub/manifest checks, HTTPS trusted-host verification, PE (`MZ`) / MSI header + `SHA256SUMS.txt` verification, single-instance mutex release, and a detached PID-waiting handoff (in-place self-replace for Standalone EXE and ShellExecute/UAC launch for NSIS/MSI installers).
-            - **Real Scannable Config QR Generator:** Replaced the decorative SVG placeholder in **Share Node QR** with a true ISO/IEC 18004 QR code generator encoding the node's actual `vless://` / `vmess://` / `trojan://` URI, plus one-click **Save PNG** and **Copy URI**.
-            - **Core Bug Fixes:** Disconnecting automatically if the currently active node is deleted; syncing `node.uri` when editing node Name/SNI; honoring the Subscription Proxy setting; guarding TLS Frag against UDP transports (`quic`/`kcp`); sanitizing comma/wildcard VCN before HTTP `Host` headers; and fixing tray mode persistence + UAC checks.
-            - **Open-Source License Compliance:** Added `THIRD-PARTY-LICENSES.md`, full license texts (`GPL-3.0.txt`, `MPL-2.0.txt`, `GPL-2.0.txt`, `APACHE-2.0.txt`) bundled into NSIS/MSI installers and Portable ZIP, installer license screen, and an in-app **Open Source Licenses** viewer in **Settings → About**.
+            ### What's New in v2.7.8
+            - **Xray-core `v26.12.22` Core Upgrade:** Upgraded bundled `xray.exe`, `geoip.dat`, and `geosite.dat` from `v26.11.9` to `v26.12.22` to stay in sync with Metro Dens Singapore nodes.
+            - **Xray `v26.12.22` Flat Outbound Schema Migration:** Migrated VLESS, VMess, and Trojan outbound config generation and raw JSON outbound sanitization from removed `settings.vnext`/`settings.servers` arrays to Xray `v26.12.22`'s flat `settings` format while preserving legacy JSON import compatibility.
+            - **Automatic Standalone Core Refresh:** Standalone EXE automatically refreshes extracted core binaries in `%AppData%\site.metrodens.metrovpn\core\` on first launch.
 
             > **SmartScreen Note:** If Windows Defender SmartScreen prompts on an unsigned build, verify the SHA-256 checksum against `SHA256SUMS.txt` and click **More info → Run anyway**.
           releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}

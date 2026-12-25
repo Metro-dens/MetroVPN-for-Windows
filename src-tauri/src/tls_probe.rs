@@ -128,7 +128,7 @@ fn format_host_port(host: &str, port: u16) -> String {
 }
 
 /// Returns true when the node needs a runtime leaf-certificate SHA-256 pin
-/// (`pinnedPeerCertSha256`) so Xray-core v26.11.9 can connect without the removed
+/// (`pinnedPeerCertSha256`) so Xray-core v26.12.22 can connect without the removed
 /// `"allowInsecure": true` directive.
 pub fn node_needs_auto_cert_pin(node: &ServerNode, settings: &AppSettings) -> bool {
     let sec = node.tls_mode.trim().to_lowercase();
@@ -167,7 +167,7 @@ pub fn node_needs_auto_cert_pin(node: &ServerNode, settings: &AppSettings) -> bo
 }
 
 /// Probes and returns a runtime `pinnedPeerCertSha256` hex string when required
-/// for Xray-core v26.11.9 TLS compatibility.
+/// for Xray-core v26.12.22 TLS compatibility.
 pub async fn resolve_cert_pin_for_node(
     node: &ServerNode,
     settings: &AppSettings,

@@ -384,23 +384,42 @@ fn sanitize_raw_outbound_for_xray26(
         }
     }
 
-    if let Some(dial_ip) = overrides.dial_ip_override.filter(|ip| !ip.trim().is_empty()) {
-        if let Some(vnext) = raw
-            .get_mut("settings")
-            .and_then(|s| s.get_mut("vnext"))
-            .and_then(|v| v.as_array_mut())
+    // Xray-core v26.12.22 removed outbound settings.vnext and settings.servers in favor of flat settings
+    if let Some(settings_obj) = raw.get_mut("settings").and_then(|s| s.as_object_mut()) {
+        if let Some(vnext_first) = settings_obj
+            .remove("vnext")
+            .and_then(|v| v.as_array().and_then(|arr| arr.first().cloned()))
+            .and_then(|v| v.as_object().cloned())
         {
-            if let Some(first) = vnext.first_mut() {
-                first["address"] = json!(dial_ip);
+            if let Some(addr) = vnext_first.get("address") {
+                settings_obj.insert("address".to_string(), addr.clone());
+            }
+            if let Some(port) = vnext_first.get("port") {
+                settings_obj.insert("port".to_string(), port.clone());
+            }
+            if let Some(user_obj) = vnext_first
+                .get("users")
+                .and_then(|u| u.as_array())
+                .and_then(|arr| arr.first())
+                .and_then(|u| u.as_object())
+            {
+                for (k, v) in user_obj {
+                    settings_obj.insert(k.clone(), v.clone());
+                }
             }
         }
-        if let Some(servers) = raw
-            .get_mut("settings")
-            .and_then(|s| s.get_mut("servers"))
-            .and_then(|v| v.as_array_mut())
+        if let Some(server_first) = settings_obj
+            .remove("servers")
+            .and_then(|v| v.as_array().and_then(|arr| arr.first().cloned()))
+            .and_then(|v| v.as_object().cloned())
         {
-            if let Some(first) = servers.first_mut() {
-                first["address"] = json!(dial_ip);
+            for (k, v) in server_first {
+                settings_obj.insert(k, v);
+            }
+        }
+        if let Some(dial_ip) = overrides.dial_ip_override.filter(|ip| !ip.trim().is_empty()) {
+            if settings_obj.contains_key("address") {
+                settings_obj.insert("address".to_string(), json!(dial_ip));
             }
         }
     }
@@ -503,7 +522,7 @@ fn build_proxy_outbound(
 
         // Resolve certificate pin (explicit pcs= from URI OR runtime-probed leaf SHA-256 for
         // allowInsecure=1 / self-signed / IP-only TLS nodes).
-        // IMPORTANT: NEVER emit "allowInsecure": true because Xray-core v26.11.9 removed it and
+        // IMPORTANT: NEVER emit "allowInsecure": true because Xray-core v26+ removed it and
         // hard-exits with code 23 if present!
         let effective_pin: Option<String> = overrides
             .cert_pin_override
@@ -703,16 +722,12 @@ fn build_proxy_outbound(
             "tag": "proxy",
             "protocol": "vmess",
             "settings": {
-                "vnext": [{
-                    "address": dial_address,
-                    "port": node.port,
-                    "users": [{
-                        "id": node.uuid,
-                        "alterId": 0,
-                        "security": node.encryption.clone().unwrap_or_else(|| "auto".into()),
-                        "level": 8
-                    }]
-                }]
+                "address": dial_address,
+                "port": node.port,
+                "id": node.uuid,
+                "alterId": 0,
+                "security": node.encryption.clone().unwrap_or_else(|| "auto".into()),
+                "level": 8
             },
             "streamSettings": stream_settings
         })
@@ -721,17 +736,17 @@ fn build_proxy_outbound(
             "tag": "proxy",
             "protocol": "trojan",
             "settings": {
-                "servers": [{
-                    "address": dial_address,
-                    "port": node.port,
-                    "password": node.uuid,
-                    "level": 8
-                }]
+                "address": dial_address,
+                "port": node.port,
+                "password": node.uuid,
+                "level": 8
             },
             "streamSettings": stream_settings
         })
     } else {
-        let mut user = json!({
+        let mut settings_obj = json!({
+            "address": dial_address,
+            "port": node.port,
             "id": node.uuid,
             "encryption": node.encryption.clone().unwrap_or_else(|| "none".into()),
             "level": 8
@@ -741,19 +756,13 @@ fn build_proxy_outbound(
                 && transport == "tcp"
                 && (security == "tls" || security == "reality")
             {
-                user["flow"] = json!(flow);
+                settings_obj["flow"] = json!(flow);
             }
         }
         json!({
             "tag": "proxy",
             "protocol": "vless",
-            "settings": {
-                "vnext": [{
-                    "address": dial_address,
-                    "port": node.port,
-                    "users": [user]
-                }]
-            },
+            "settings": settings_obj,
             "streamSettings": stream_settings
         })
     };
@@ -790,6 +799,10 @@ mod tests {
 
         let proxy = &cfg["outbounds"][0];
         let tls = &proxy["streamSettings"]["tlsSettings"];
+        assert_eq!(proxy["settings"]["address"], "1.2.3.4");
+        assert_eq!(proxy["settings"]["id"], "a94b7c12-e3f1-48a2-b910-81c450d912fa");
+        assert_eq!(proxy["settings"]["flow"], "xtls-rprx-vision");
+        assert!(proxy["settings"].get("vnext").is_none());
         assert_eq!(tls["verifyPeerCertByName"], "vpn.metrodens.site");
         assert!(tls.get("allowInsecure").is_none());
     }
@@ -828,7 +841,8 @@ mod tests {
         );
         let proxy = &cfg["outbounds"][0];
         let tls = &proxy["streamSettings"]["tlsSettings"];
-        assert_eq!(proxy["settings"]["vnext"][0]["address"], "185.100.10.20");
+        assert_eq!(proxy["settings"]["address"], "185.100.10.20");
+        assert!(proxy["settings"].get("vnext").is_none());
         assert_eq!(tls["serverName"], "st1.zoom.us");
         assert_eq!(tls["verifyPeerCertByName"], "vpn.metrodens.site,st1.zoom.us");
         assert!(tls.get("allowInsecure").is_none());
@@ -871,5 +885,37 @@ mod tests {
         assert_eq!(ss["network"], "xhttp");
         assert_eq!(ss["xhttpSettings"]["mode"], "stream-one");
         assert_eq!(ss["xhttpSettings"]["path"], "/h2");
+    }
+
+    #[test]
+    fn test_sanitize_raw_outbound_flattens_legacy_vnext_for_xray26_12() {
+        let legacy = json!({
+            "tag": "custom",
+            "protocol": "vless",
+            "settings": {
+                "vnext": [{
+                    "address": "vpn.metrodens.site",
+                    "port": 443,
+                    "users": [{
+                        "id": "11111111-2222-3333-4444-555555555555",
+                        "encryption": "none",
+                        "level": 8
+                    }]
+                }]
+            },
+            "streamSettings": { "network": "tcp", "security": "tls" }
+        });
+        let out = sanitize_raw_outbound_for_xray26(
+            legacy,
+            XrayBuildOverrides {
+                dial_ip_override: Some("172.236.133.252"),
+                cert_pin_override: None,
+            },
+            false,
+        );
+        assert!(out["settings"].get("vnext").is_none());
+        assert_eq!(out["settings"]["address"], "172.236.133.252");
+        assert_eq!(out["settings"]["port"], 443);
+        assert_eq!(out["settings"]["id"], "11111111-2222-3333-4444-555555555555");
     }
 }

@@ -86,7 +86,7 @@ import ispMobitelImg from './assets/isp_mobitel.jpg';
 import metrovpnWordmark from './assets/metrovpn_wordmark.png';
 import metrovpnApkIcon from './assets/metrovpn_apk_icon.png';
 
-const APP_VERSION = '2.7.7';
+const APP_VERSION = '2.7.8';
 
 const OPEN_SOURCE_LICENSES = [
   {
@@ -99,7 +99,7 @@ const OPEN_SOURCE_LICENSES = [
   },
   {
     name: 'Xray-core (xray.exe)',
-    version: 'v26.11.9',
+    version: 'v26.12.22',
     license: 'MPL-2.0',
     copyright: 'Project X / XTLS Contributors',
     url: 'https://github.com/XTLS/Xray-core',
@@ -3944,7 +3944,7 @@ function SettingsScreen() {
               <div className="min-w-0">
                 <img src={metrovpnWordmark} alt="Metrovpn" className="h-[20px] w-auto object-contain mb-0.5" />
                 <div className="font-mono text-[11px] truncate" style={{ color: COLORS.textMuted }}>
-                  v{APP_VERSION} • Xray v26.11.9 • Fixed :10808/:10809
+                  v{APP_VERSION} • Xray v26.12.22 • Fixed :10808/:10809
                 </div>
               </div>
             </div>
@@ -4051,7 +4051,7 @@ function SettingsScreen() {
               </div>
               <div className="text-[10.5px] leading-relaxed space-y-0.5" style={{ color: COLORS.textMuted }}>
                 <div>• Metrovpn Desktop — MIT License (© 2026 Metro Dens)</div>
-                <div>• Xray-core v26.11.9 — MPL-2.0 (XTLS/Xray-core)</div>
+                <div>• Xray-core v26.12.22 — MPL-2.0 (XTLS/Xray-core)</div>
                 <div>• tun2socks v2.7.0 — GPL-3.0 (xjasonlyu/tun2socks)</div>
                 <div>• Wintun Driver — WireGuard Prebuilt / GPL-2.0</div>
                 <div>• v2fly GeoIP/GeoSite — CC-BY-SA-4.0 (MaxMind) &amp; MIT</div>
@@ -5746,7 +5746,7 @@ function XrayLogsDrawer() {
                     Live Xray Core Logs
                   </h3>
                   <p className="text-[11px]" style={{ color: COLORS.textMuted }}>
-                    Xray-core v26.11.9 • Strict VCN Telemetry
+                    Xray-core v26.12.22 • Strict VCN Telemetry
                   </p>
                 </div>
               </div>

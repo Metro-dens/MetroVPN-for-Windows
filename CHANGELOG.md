@@ -1,5 +1,15 @@
 # Changelog
 
+## [v2.7.8] - 2026-12-25
+
+### Upgraded & Migrated
+- **Xray-core `v26.12.22` Core & GeoIP/GeoSite Update (`scripts/fetch-core.ps1`, `vpn_manager.rs`, `App.jsx`):**
+  - Upgraded bundled `xray.exe`, `wintun.dll`, `geoip.dat`, and `geosite.dat` from `v26.11.9` to official `XTLS/Xray-core v26.12.22` to match Metro Dens Singapore servers.
+  - Bumped desktop package version to `2.7.8` so Standalone EXE builds automatically upgrade extracted core binaries under `%AppData%\site.metrodens.metrovpn\core\`.
+- **Xray `v26.12.22` Flat Outbound Schema Compatibility (`xray_config.rs`, `parser.rs`):**
+  - Migrated VLESS, VMess, and Trojan outbound generators from removed `settings.vnext` / `settings.servers` arrays to Xray `v26.12.22`'s required flat `settings` format.
+  - Updated `sanitize_raw_outbound_for_xray26` to automatically flatten legacy imported `.json` outbounds (`vnext` / `servers`) and updated the JSON parser (`parser.rs`) to read both flat and legacy outbound schemas.
+
 ## [v2.7.7] - 2026-11-27
 
 ### Fixed & Added

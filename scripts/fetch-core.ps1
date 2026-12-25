@@ -1,6 +1,6 @@
 $ErrorActionPreference = "Stop"
 
-$xrayVersion = "v26.11.9"
+$xrayVersion = "v26.12.22"
 $tunVersion = "v2.7.0"
 
 New-Item -ItemType Directory -Force -Path "src-tauri/binaries", "src-tauri/resources" | Out-Null

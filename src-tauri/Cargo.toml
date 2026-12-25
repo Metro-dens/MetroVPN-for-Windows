@@ -1,6 +1,6 @@
 [package]
 name = "metrovpn"
-version = "2.7.7"
+version = "2.7.8"
 description = "Metrovpn Desktop — High-contrast Crimson Void VPN client powered by Xray-core"
 authors = ["Metro Dens"]
 license = "MIT"

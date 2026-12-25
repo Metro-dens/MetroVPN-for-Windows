@@ -108,7 +108,7 @@ impl AppState {
         }
         logs.push_back(make_log(
             "Info",
-            "Metrovpn Desktop engine ready (Xray-core v26.11.9 • Fixed SOCKS:10808 / HTTP:10809)",
+            "Metrovpn Desktop engine ready (Xray-core v26.12.22 • Fixed SOCKS:10808 / HTTP:10809)",
         ));
 
         Self {
@@ -540,14 +540,14 @@ pub async fn connect_internal(
         );
     }
 
-    // Xray-core v26.11.9 removed "allowInsecure": true (exit 23). When a node requests
+    // Xray-core v26+ removed "allowInsecure": true (exit 23). When a node requests
     // allowInsecure=1, Allow Insecure Fallback, or IP-only TLS without VCN, probe the
     // server's leaf X.509 SHA-256 over TLS and emit pinnedPeerCertSha256 instead.
     let cert_pin_override = if node_needs_auto_cert_pin(&node, &settings) {
         state.push_log(
             Some(&app),
             "TLS",
-            "Probing server leaf certificate SHA-256 for Xray v26.11.9 pinnedPeerCertSha256...",
+            "Probing server leaf certificate SHA-256 for Xray v26.12.22 pinnedPeerCertSha256...",
         );
         match resolve_cert_pin_for_node(&node, &settings, dial_ip_override).await {
             Some(pin) => {

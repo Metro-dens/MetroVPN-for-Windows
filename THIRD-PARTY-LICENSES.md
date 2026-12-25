@@ -8,11 +8,11 @@ Metrovpn for Windows bundles and/or depends on the following third-party open-so
 
 ## 1. Bundled Core Binaries & Data Assets
 
-### Xray-core (`xray.exe` — `v26.11.9`)
+### Xray-core (`xray.exe` — `v26.12.22`)
 - **Copyright:** Project X / XTLS Contributors
 - **License:** Mozilla Public License 2.0 (**MPL-2.0**) — full text in [`licenses/MPL-2.0.txt`](licenses/MPL-2.0.txt)
 - **Source Code:** <https://github.com/XTLS/Xray-core>
-- **Exact Version Source:** <https://github.com/XTLS/Xray-core/releases/tag/v26.11.9>
+- **Exact Version Source:** <https://github.com/XTLS/Xray-core/releases/tag/v26.12.22>
 - **Distribution Notice:** Shipped as an unmodified prebuilt executable (`xray.exe`) invoked as an external process. Source code is publicly available under MPL-2.0 at the URLs above.
 
 ### tun2socks (`tun2socks.exe` — `v2.7.0`)

@@ -1,1 +1,46 @@
 @import "tailwindcss";
+
+.metro-card-hover {
+  transition: border-color 150ms ease, background-color 150ms ease, box-shadow 150ms ease;
+}
+.metro-card-hover:hover,
+.metro-card-hover:focus-visible {
+  border-color: rgba(255, 115, 105, 0.68) !important;
+  outline: none;
+}
+
+.metro-input-focus {
+  transition: border-color 150ms ease, box-shadow 150ms ease;
+}
+.metro-input-focus:focus,
+.metro-input-focus:focus-within {
+  border-color: rgba(255, 115, 105, 0.72) !important;
+  box-shadow: 0 0 0 1px rgba(255, 115, 105, 0.22);
+  outline: none;
+}
+
+.metro-btn-taupe:hover:not(:disabled) {
+  background-color: #5C4341 !important;
+  border-color: rgba(255, 210, 206, 0.34) !important;
+}
+
+.metro-btn-crimson:hover:not(:disabled) {
+  background-color: #B50D17 !important;
+  border-color: rgba(255, 130, 120, 0.55) !important;
+}
+
+.metro-btn-surface:hover:not(:disabled) {
+  background-color: rgba(46, 36, 38, 0.88) !important;
+  border-color: rgba(255, 224, 222, 0.22) !important;
+}
+
+.metro-btn-danger:hover:not(:disabled) {
+  background-color: rgba(74, 24, 28, 0.88) !important;
+  border-color: rgba(255, 84, 73, 0.45) !important;
+}
+
+.metro-nav-btn:hover:not([data-active="true"]) {
+  background-color: rgba(47, 35, 37, 0.85) !important;
+  color: #F4ECEC !important;
+}
+

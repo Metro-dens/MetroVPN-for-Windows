@@ -62,14 +62,16 @@ pub async fn probe_tls_leaf_sha256(
     port: u16,
     sni: &str,
 ) -> Result<String, String> {
-    let dial_clean = dial_host.trim();
+    let dial_clean = dial_host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
     if dial_clean.is_empty() {
         return Err("Empty dial host for TLS certificate probe".into());
     }
-    let sni_clean = if sni.trim().is_empty() {
-        dial_clean
-    } else {
-        sni.trim()
+    let sni_clean = {
+        let s = sni.trim().trim_start_matches('[').trim_end_matches(']');
+        if s.is_empty() { dial_clean } else { s }
     };
 
     let server_name = ServerName::try_from(sni_clean.to_string())
@@ -118,6 +120,11 @@ pub async fn probe_tls_leaf_sha256(
     Ok(hex)
 }
 
+fn is_ip_literal(raw: &str) -> bool {
+    let bare = raw.trim().trim_start_matches('[').trim_end_matches(']');
+    bare.parse::<IpAddr>().is_ok()
+}
+
 fn format_host_port(host: &str, port: u16) -> String {
     let bare = host.trim_start_matches('[').trim_end_matches(']');
     if bare.contains(':') {
@@ -148,9 +155,11 @@ pub fn node_needs_auto_cert_pin(node: &ServerNode, settings: &AppSettings) -> bo
     if node.allow_insecure || settings.allow_insecure_fallback || !settings.cert_pinning {
         return true;
     }
-    // IP-based TLS server with no explicit VCN and no domain Host header cannot pass
-    // hostname verification when SNI is spoofed or an IP literal.
-    let addr_is_ip = node.address.trim().parse::<IpAddr>().is_ok();
+    // Only auto-pin IP-based TLS servers when SNI is empty or itself an IP literal
+    // (preserving normal CA verification when a valid domain SNI/VCN/Host is configured).
+    let addr_is_ip = is_ip_literal(&node.address);
+    let sni_clean = node.sni.trim();
+    let sni_empty_or_ip = sni_clean.is_empty() || is_ip_literal(sni_clean);
     let has_vcn = node
         .vcn_host
         .as_deref()
@@ -161,9 +170,9 @@ pub fn node_needs_auto_cert_pin(node: &ServerNode, settings: &AppSettings) -> bo
         .host
         .as_deref()
         .map(str::trim)
-        .filter(|s| !s.is_empty() && s.parse::<IpAddr>().is_err())
+        .filter(|s| !s.is_empty() && !is_ip_literal(s))
         .is_some();
-    addr_is_ip && !has_vcn && !has_domain_host
+    addr_is_ip && sni_empty_or_ip && !has_vcn && !has_domain_host
 }
 
 /// Probes and returns a runtime `pinnedPeerCertSha256` hex string when required

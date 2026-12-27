@@ -74,6 +74,7 @@ import {
   openExternalUrl,
   pickExeFile,
   readClipboard,
+  savePngDialog,
   showMainWindowFromTray,
   windowHide,
   windowMinimize,
@@ -462,61 +463,149 @@ function formatUsageData(usedGB) {
   return `${(usedGB || 0).toFixed(2)} GB`;
 }
 
+function safeDecodeURIComponent(str) {
+  if (typeof str !== 'string') return '';
+  try {
+    return decodeURIComponent(str);
+  } catch {
+    return str;
+  }
+}
+
+function safeDecodeBase64Utf8(raw) {
+  try {
+    let cleaned = String(raw || '').trim().replace(/-/g, '+').replace(/_/g, '/');
+    if (!cleaned) return null;
+    const pad = cleaned.length % 4;
+    if (pad) cleaned += '='.repeat(4 - pad);
+    const bin = atob(cleaned);
+    const bytes = Uint8Array.from(bin, (ch) => ch.charCodeAt(0));
+    return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+  } catch {
+    return null;
+  }
+}
+
+function detectIspNameFromText(text) {
+  const lower = String(text || '').toLowerCase();
+  if (lower.includes('mobitel')) return 'Mobitel';
+  if (lower.includes('dialog')) return 'Dialog';
+  if (lower.includes('hutch')) return 'Hutch';
+  if (lower.includes('airtel')) return 'Airtel';
+  if (lower.includes('slt') || lower.includes('stl') || lower.includes('fiber')) return 'SLT Fiber';
+  return 'Custom';
+}
+
+function formatTransportLabel(rawTransport) {
+  const rawTr = String(rawTransport || 'tcp').toLowerCase();
+  if (rawTr === 'ws') return 'WS';
+  if (rawTr === 'grpc') return 'gRPC';
+  if (rawTr === 'httpupgrade') return 'HTTPUpgrade';
+  if (rawTr === 'xhttp' || rawTr === 'splithttp') return 'XHTTP';
+  if (rawTr === 'h2' || rawTr === 'http') return 'H2';
+  if (rawTr === 'kcp') return 'mKCP';
+  return 'TCP';
+}
+
+function speedToGaugeFraction(mbps) {
+  const v = Math.max(0, Number(mbps) || 0);
+  if (v <= 0.01) return 0.06;
+  // Smooth Ookla-style nonlinear curve spanning 0 -> 1000+ Mbps
+  const stops = [
+    [0, 0.06],
+    [10, 0.22],
+    [50, 0.44],
+    [100, 0.58],
+    [250, 0.76],
+    [500, 0.9],
+    [1000, 0.98],
+  ];
+  for (let i = 1; i < stops.length; i++) {
+    const [x0, y0] = stops[i - 1];
+    const [x1, y1] = stops[i];
+    if (v <= x1) {
+      return y0 + ((v - x0) / (x1 - x0)) * (y1 - y0);
+    }
+  }
+  return 0.98;
+}
+
 function parsePreviewNode(raw, mode = 'uri') {
-  const trimmed = raw.trim();
+  const trimmed = String(raw || '').trim();
   if (!trimmed) return null;
   if (mode === 'json' || trimmed.startsWith('{')) {
     try {
       const obj = JSON.parse(trimmed);
-      const net = String(obj?.streamSettings?.network || 'tcp').toUpperCase();
+      const net = formatTransportLabel(obj?.streamSettings?.network || 'tcp');
       const sec = String(obj?.streamSettings?.security || 'tls').toUpperCase();
       const hasVcn = Boolean(obj?.streamSettings?.tlsSettings?.verifyPeerCertByName);
+      const fallbackAddr =
+        obj?.settings?.vnext?.[0]?.address || obj?.settings?.servers?.[0]?.address || '';
+      const sni = String(
+        obj.sni || obj?.streamSettings?.tlsSettings?.serverName || fallbackAddr || ''
+      ).trim();
+      const name = String(obj.tag || fallbackAddr || 'Imported Xray JSON Node').trim();
       return {
-        name: obj.tag || 'Imported Xray JSON Node',
-        isp: obj.isp || 'SLT Fiber',
-        sni: obj.sni || obj?.streamSettings?.tlsSettings?.serverName || 'st1.zoom.us',
+        name,
+        isp: obj.isp || detectIspNameFromText(`${name} ${sni}`),
+        sni: sni || '—',
         protocol: hasVcn ? `${net}+TLS+VCN` : `${net}+${sec}`,
       };
     } catch {
       return null;
     }
   }
-  const lower = trimmed.toLowerCase();
+
+  const firstLine =
+    trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .find((l) => /^(?:vless|vmess|trojan):\/\//i.test(l)) || trimmed;
+
+  const lower = firstLine.toLowerCase();
   if (!lower.startsWith('vless://') && !lower.startsWith('vmess://') && !lower.startsWith('trojan://')) {
     return null;
   }
-  const hashIdx = trimmed.indexOf('#');
-  let name = 'Imported Tunnel Node';
-  if (hashIdx !== -1 && hashIdx < trimmed.length - 1) {
-    try {
-      name = decodeURIComponent(trimmed.slice(hashIdx + 1));
-    } catch {
-      name = trimmed.slice(hashIdx + 1);
+
+  if (lower.startsWith('vmess://')) {
+    const b64Part = firstLine.slice('vmess://'.length).split('#')[0].trim();
+    const decoded = safeDecodeBase64Utf8(b64Part);
+    if (decoded) {
+      try {
+        const obj = JSON.parse(decoded);
+        if (obj && typeof obj === 'object') {
+          const name = String(obj.ps || obj.add || 'Imported VMess Node').trim();
+          const sni = String(obj.sni || obj.host || obj.add || '').trim();
+          const trLabel = formatTransportLabel(obj.net || 'tcp');
+          const sec = String(obj.tls || '').toLowerCase();
+          const baseProto = sec === 'tls' ? `${trLabel}+TLS` : sec === 'reality' ? `${trLabel}+REALITY` : trLabel;
+          return {
+            name: name || 'Imported VMess Node',
+            isp: detectIspNameFromText(`${name} ${sni} ${obj.host || ''}`),
+            sni: sni || '—',
+            protocol: `VMess • ${baseProto}`,
+          };
+        }
+      } catch {
+        // Fall through to generic URI parsing for AEAD vmess:// links
+      }
     }
   }
-  const sniMatch = trimmed.match(/[?&](?:sni|serverName|peer)=([^&#]+)/i);
-  const hostMatch = trimmed.match(/@(?:\[([^\]]+)\]|([^:/?#]+))/i);
-  const host = hostMatch ? hostMatch[1] || hostMatch[2] || '' : '';
-  const sni = sniMatch ? decodeURIComponent(sniMatch[1]) : host || 'st1.zoom.us';
-  const typeMatch = trimmed.match(/[?&](?:type|network)=([^&#]+)/i);
-  const secMatch = trimmed.match(/[?&]security=([^&#]+)/i);
-  const rawTr = (typeMatch ? typeMatch[1] : 'tcp').toLowerCase();
-  const trLabel =
-    rawTr === 'ws'
-      ? 'WS'
-      : rawTr === 'grpc'
-      ? 'gRPC'
-      : rawTr === 'httpupgrade'
-      ? 'HTTPUpgrade'
-      : rawTr === 'xhttp' || rawTr === 'splithttp'
-      ? 'XHTTP'
-      : rawTr === 'h2' || rawTr === 'http'
-      ? 'H2'
-      : rawTr === 'kcp'
-      ? 'mKCP'
-      : 'TCP';
-  const rawSec = (secMatch ? secMatch[1] : 'tls').toLowerCase();
-  const hasExplicitVcn = /[?&](?:vcn|verifyPeerCertByName)=/i.test(trimmed);
+
+  const hashIdx = firstLine.indexOf('#');
+  let name = 'Imported Tunnel Node';
+  if (hashIdx !== -1 && hashIdx < firstLine.length - 1) {
+    name = safeDecodeURIComponent(firstLine.slice(hashIdx + 1)).trim() || 'Imported Tunnel Node';
+  }
+  const sniMatch = firstLine.match(/[?&](?:sni|serverName|peer)=([^&#]+)/i);
+  const hostMatch = firstLine.match(/@(?:\[([^\]]+)\]|([^:/?#]+))/i);
+  const host = safeDecodeURIComponent(hostMatch ? hostMatch[1] || hostMatch[2] || '' : '').trim();
+  const sni = sniMatch ? safeDecodeURIComponent(sniMatch[1]).trim() : host;
+  const typeMatch = firstLine.match(/[?&](?:type|network)=([^&#]+)/i);
+  const secMatch = firstLine.match(/[?&]security=([^&#]+)/i);
+  const trLabel = formatTransportLabel(typeMatch ? safeDecodeURIComponent(typeMatch[1]) : 'tcp');
+  const rawSec = (secMatch ? safeDecodeURIComponent(secMatch[1]) : 'tls').toLowerCase();
+  const hasExplicitVcn = /[?&](?:vcn|verifyPeerCertByName)=/i.test(firstLine);
   const baseProto =
     rawSec === 'reality'
       ? `${trLabel}+REALITY`
@@ -528,21 +617,13 @@ function parsePreviewNode(raw, mode = 'uri') {
   const protocol = lower.startsWith('trojan://')
     ? `Trojan • ${baseProto}`
     : lower.startsWith('vmess://')
-    ? 'VMess'
+    ? `VMess • ${baseProto}`
     : baseProto;
 
   return {
     name,
-    isp: lower.includes('dialog')
-      ? 'Dialog'
-      : lower.includes('mobitel')
-      ? 'Mobitel'
-      : lower.includes('hutch')
-      ? 'Hutch'
-      : lower.includes('airtel')
-      ? 'Airtel'
-      : 'SLT Fiber',
-    sni,
+    isp: detectIspNameFromText(`${name} ${sni} ${host}`),
+    sni: sni || '—',
     protocol,
   };
 }
@@ -562,7 +643,7 @@ const DEFAULT_SETTINGS_STATE = {
   systemMode: 'TUN',
   tunnelProfile: 'Strict VCN',
   lanProxySharing: false,
-  splitTunneling: true,
+  splitTunneling: false,
   bypassLan: true,
   dnsResolver: 'Cloudflare 1.1.1.1',
   customDohUrl: 'https://dns.quad9.net/dns-query',
@@ -602,7 +683,7 @@ const DEFAULT_SETTINGS_STATE = {
   autoCheckUpdates: true,
 };
 
-function MetroProvider({ children }) {
+function MetroProvider({ children, isTray = false }) {
   const [activeRoute, setActiveRoute] = useState('home');
   const [railExpanded, setRailExpanded] = useState(false);
   const [windowMinimizedToTray, setWindowMinimizedToTray] = useState(false);
@@ -614,6 +695,7 @@ function MetroProvider({ children }) {
   const [nodes, setNodes] = useState(INITIAL_NODES);
   const [activeNodeId, setActiveNodeId] = useState(null);
   const [testingAllPings, setTestingAllPings] = useState(false);
+  const [failedPingIds, setFailedPingIds] = useState({});
   const [syncingQuotaIds, setSyncingQuotaIds] = useState({});
 
   const [downHistory, setDownHistory] = useState(Array(14).fill(0));
@@ -622,6 +704,15 @@ function MetroProvider({ children }) {
 
   const [speedTestActive, setSpeedTestActive] = useState(false);
   const [speedTestProgress, setSpeedTestProgress] = useState(null);
+  const [speedTestPhase, setSpeedTestPhase] = useState('ready');
+  const [speedTestError, setSpeedTestError] = useState('');
+  const [speedTestGauge, setSpeedTestGauge] = useState({ speed: 0, fraction: 0.06 });
+  const [speedTestMetrics, setSpeedTestMetrics] = useState({
+    ping: 0,
+    jitter: 0,
+    download: 0,
+    upload: 0,
+  });
   const [speedHistory, setSpeedHistory] = useState([]);
 
   const [settingsState, setSettingsState] = useState(DEFAULT_SETTINGS_STATE);
@@ -635,12 +726,14 @@ function MetroProvider({ children }) {
   const [onboardingOpen, setOnboardingOpen] = useState(false);
   const [appsModalOpen, setAppsModalOpen] = useState(false);
   const [scanningApps, setScanningApps] = useState(false);
+  const [appsError, setAppsError] = useState('');
   const [logsDrawerOpen, setLogsDrawerOpen] = useState(false);
   const [adminModalOpen, setAdminModalOpen] = useState(false);
   const [pendingTunNodeId, setPendingTunNodeId] = useState(null);
   const [shareNodeModal, setShareNodeModal] = useState(null);
   const [editNodeModal, setEditNodeModal] = useState(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [updateCheckError, setUpdateCheckError] = useState('');
   const [updateInfo, setUpdateInfo] = useState(null);
   const [updateModalOpen, setUpdateModalOpen] = useState(false);
   const [downloadingUpdate, setDownloadingUpdate] = useState(false);
@@ -652,15 +745,22 @@ function MetroProvider({ children }) {
   const [toasts] = useState([]);
   const [connectionError, setConnectionError] = useState('');
 
-  const logsStreamingRef = useRef(true);
-  useEffect(() => {
-    logsStreamingRef.current = logsStreaming;
-  }, [logsStreaming]);
-
   const settingsRef = useRef(settingsState);
+  const connectionStatusRef = useRef(connectionStatus);
+  const activeNodeIdRef = useRef(activeNodeId);
+  const connectReqIdRef = useRef(0);
+
   useEffect(() => {
     settingsRef.current = settingsState;
   }, [settingsState]);
+
+  useEffect(() => {
+    connectionStatusRef.current = connectionStatus;
+  }, [connectionStatus]);
+
+  useEffect(() => {
+    activeNodeIdRef.current = activeNodeId;
+  }, [activeNodeId]);
 
   const appendLog = useCallback((tag, msg) => {
     const now = new Date();
@@ -668,6 +768,17 @@ function MetroProvider({ children }) {
       .map((v) => String(v).padStart(2, '0'))
       .join(':');
     setLogs((prev) => [...prev.slice(-499), { id: `l-${Date.now()}-${Math.random()}`, time, tag, msg }]);
+  }, []);
+
+  const clearLogs = useCallback(async () => {
+    setLogs([]);
+    if (IN_TAURI) {
+      try {
+        await invokeCmd('clear_logs');
+      } catch {
+        // ignore clear_logs error
+      }
+    }
   }, []);
 
   // Floating toast popups are intentionally silenced (only native Windows toast fires on VPN connect).
@@ -685,7 +796,7 @@ function MetroProvider({ children }) {
   const syncingAllRef = useRef(false);
   const lastAllSyncMsRef = useRef(0);
   const syncAllQuotas = useCallback(async (force = false) => {
-    if (!IN_TAURI || syncingAllRef.current) return;
+    if (!IN_TAURI || isTray || syncingAllRef.current) return;
     const now = Date.now();
     if (!force && now - lastAllSyncMsRef.current < 4000) return;
     syncingAllRef.current = true;
@@ -700,186 +811,326 @@ function MetroProvider({ children }) {
     } finally {
       syncingAllRef.current = false;
     }
-  }, []);
+  }, [isTray]);
 
   const applySettingsObject = useCallback((s) => {
     if (!s) return;
-    setSettingsState((prev) => ({
+    const prev = settingsRef.current;
+    const next = {
       ...prev,
       ...s,
       socksPort: 10808,
       httpPort: 10809,
       windowsApps: Array.isArray(s.windowsApps) ? s.windowsApps : prev.windowsApps,
       savedSubscriptions: Array.isArray(s.savedSubscriptions) ? s.savedSubscriptions : prev.savedSubscriptions,
-    }));
+    };
+    settingsRef.current = next;
+    setSettingsState(next);
     if (s.activeNodeId !== undefined) {
-      setActiveNodeId(s.activeNodeId || null);
+      const nextId = s.activeNodeId || null;
+      activeNodeIdRef.current = nextId;
+      setActiveNodeId(nextId);
     }
   }, []);
 
+  const patchSettingsLocal = useCallback((patch) => {
+    if (!patch) return;
+    const next = {
+      ...settingsRef.current,
+      ...patch,
+      socksPort: 10808,
+      httpPort: 10809,
+    };
+    settingsRef.current = next;
+    setSettingsState(next);
+    if (patch.activeNodeId !== undefined) {
+      const nextId = patch.activeNodeId || null;
+      activeNodeIdRef.current = nextId;
+      setActiveNodeId(nextId);
+    }
+  }, []);
+
+  const selectActiveNodeId = useCallback(
+    (nodeId) => {
+      const nextId = nodeId || null;
+      activeNodeIdRef.current = nextId;
+      setActiveNodeId(nextId);
+      patchSettingsLocal({ activeNodeId: nextId });
+    },
+    [patchSettingsLocal]
+  );
+
+  const syncWindowsAppsLocal = useCallback(
+    (apps) => {
+      if (!Array.isArray(apps)) return;
+      patchSettingsLocal({ windowsApps: apps });
+    },
+    [patchSettingsLocal]
+  );
+
+  const applyStatusSnapshot = useCallback(
+    (status, { isEvent = false } = {}) => {
+      if (!status) return;
+      const rawNorm = (status.status || 'Disconnected').toLowerCase();
+      const norm = rawNorm === 'error' ? 'disconnected' : rawNorm;
+      connectionStatusRef.current = norm;
+      setConnectionStatus(norm);
+      setSessionSeconds(status.elapsedSecs || 0);
+      if (status.systemMode) {
+        patchSettingsLocal({ systemMode: status.systemMode });
+      }
+      if (status.activeNodeId !== undefined) {
+        const nextId = status.activeNodeId || null;
+        if (nextId || isEvent) {
+          selectActiveNodeId(nextId);
+        }
+      }
+      if (status.localLanIp) {
+        setLocalLanIp(status.localLanIp);
+      }
+      if (rawNorm === 'connected') {
+        setConnectionError(status.message ? String(status.message) : '');
+      } else if (rawNorm === 'disconnected') {
+        setDownHistory(Array(14).fill(0));
+        setUpHistory(Array(14).fill(0));
+        setTotalSessionBytes({ down: 0, up: 0 });
+        setSettingsNeedsReconnect(false);
+        setConnectionError('');
+      } else if (rawNorm === 'error') {
+        setDownHistory(Array(14).fill(0));
+        setUpHistory(Array(14).fill(0));
+        setTotalSessionBytes({ down: 0, up: 0 });
+        setSettingsNeedsReconnect(false);
+        setConnectionError(status.message ? String(status.message) : 'Connection failed');
+      }
+    },
+    [patchSettingsLocal, selectActiveNodeId]
+  );
+
   useEffect(() => {
-    if (!IN_TAURI) return;
+    if (!IN_TAURI) return undefined;
     let mounted = true;
     const unsubs = [];
 
+    const addListener = async (eventName, handler) => {
+      const unsub = await listenEvent(eventName, handler);
+      if (!mounted) {
+        if (typeof unsub === 'function') unsub();
+        return;
+      }
+      unsubs.push(unsub);
+    };
+
     (async () => {
       try {
-        const [srvList, settings, status, initLogs, history] = await Promise.all([
+        // Register ALL listeners BEFORE initial IPC fetches so startup events are never missed
+        const listenerPromises = [
+          addListener('vpn://servers-updated', (updatedList) => {
+            if (!mounted || !Array.isArray(updatedList)) return;
+            setNodes(updatedList);
+            const curId = activeNodeIdRef.current;
+            if (!curId || !updatedList.some((n) => n.id === curId)) {
+              const fallbackId = updatedList[0]?.id || null;
+              selectActiveNodeId(fallbackId);
+            }
+          }),
+          addListener('vpn://telemetry', (payload) => {
+            if (!mounted || !payload) return;
+            const downMbps = Number(((payload.downBps * 8) / 1_000_000).toFixed(2));
+            const upMbps = Number(((payload.upBps * 8) / 1_000_000).toFixed(2));
+            setSessionSeconds(payload.elapsedSecs || 0);
+            setTotalSessionBytes({ down: payload.totalDown || 0, up: payload.totalUp || 0 });
+            setDownHistory((prev) => [...prev.slice(1), downMbps]);
+            setUpHistory((prev) => [...prev.slice(1), upMbps]);
+            if (payload.activeNodeQuotaUsedGb != null) {
+              const targetId = settingsRef.current?.activeNodeId || activeNodeIdRef.current;
+              setNodes((prev) =>
+                prev.map((n, idx) =>
+                  (targetId ? n.id === targetId : idx === 0)
+                    ? { ...n, quotaUsedGB: payload.activeNodeQuotaUsedGb }
+                    : n
+                )
+              );
+            }
+          }),
+          addListener('vpn://quota-updated', (updatedNode) => {
+            if (!mounted || !updatedNode) return;
+            setNodes((prev) => prev.map((n) => (n.id === updatedNode.id ? { ...n, ...updatedNode } : n)));
+          }),
+          addListener('vpn://status', (status) => {
+            if (!mounted || !status) return;
+            applyStatusSnapshot(status, { isEvent: true });
+          }),
+          addListener('vpn://ping-updated', (res) => {
+            if (!mounted || !res) return;
+            setNodes((prev) =>
+              prev.map((n) =>
+                n.id === res.id ? { ...n, ping: res.pingMs ?? null, online: Boolean(res.online) } : n
+              )
+            );
+            setFailedPingIds((prev) => {
+              const next = { ...prev };
+              if (res.pingMs == null || !res.online) {
+                next[res.id] = true;
+              } else {
+                delete next[res.id];
+              }
+              return next;
+            });
+          }),
+        ];
+
+        if (!isTray) {
+          listenerPromises.push(
+            addListener('update://progress', (prog) => {
+              if (!mounted || !prog) return;
+              setUpdateDownloadProgress(prog);
+              if (prog.phase === 'error' || prog.phase === 'ready') {
+                setDownloadingUpdate(false);
+              }
+            }),
+            addListener('vpn://log', (entry) => {
+              if (!mounted || !entry) return;
+              setLogs((prev) => [...prev.slice(-499), entry]);
+            }),
+            addListener('speedtest://progress', (prog) => {
+              if (!mounted || !prog) return;
+              setSpeedTestProgress(prog);
+              if (prog.phase === 'error') {
+                setSpeedTestPhase('ready');
+                setSpeedTestGauge({ speed: 0, fraction: 0.06 });
+                return;
+              }
+              setSpeedTestPhase(prog.phase || 'ready');
+              if (prog.mbps != null) {
+                setSpeedTestGauge({
+                  speed: prog.mbps,
+                  fraction: speedToGaugeFraction(prog.mbps),
+                });
+              }
+              setSpeedTestMetrics((prev) => ({
+                ping: prog.pingMs ?? prev.ping,
+                jitter: prog.jitterMs ?? prev.jitter,
+                download: prog.downloadMbps ?? prev.download,
+                upload: prog.uploadMbps ?? prev.upload,
+              }));
+            })
+          );
+        }
+
+        await Promise.all(listenerPromises);
+        if (!mounted) return;
+
+        if (isTray) {
+          const [srvList, settings, status] = await Promise.all([
+            invokeCmd('list_servers'),
+            invokeCmd('get_settings'),
+            invokeCmd('get_status'),
+          ]);
+          if (!mounted) return;
+          applySettingsObject(settings);
+          if (Array.isArray(srvList)) {
+            setNodes(srvList);
+            if (!settings?.activeNodeId && srvList[0]) {
+              selectActiveNodeId(srvList[0].id);
+            }
+          }
+          if (status) {
+            applyStatusSnapshot(status, { isEvent: false });
+          }
+        } else {
+          const [srvList, settings, status, initLogs, history] = await Promise.all([
+            invokeCmd('list_servers'),
+            invokeCmd('get_settings'),
+            invokeCmd('get_status'),
+            invokeCmd('get_logs'),
+            invokeCmd('get_speed_history'),
+          ]);
+          if (!mounted) return;
+          applySettingsObject(settings);
+          if (Array.isArray(srvList)) {
+            setNodes(srvList);
+            if (!settings?.activeNodeId && srvList[0]) {
+              selectActiveNodeId(srvList[0].id);
+            }
+            if (srvList.length > 0) {
+              syncAllQuotas(true);
+            }
+          }
+          if (settings && !settings.onboardingCompleted) {
+            setOnboardingOpen(true);
+          }
+          if (status) {
+            applyStatusSnapshot(status, { isEvent: false });
+          }
+          if (Array.isArray(initLogs)) setLogs(initLogs);
+          if (Array.isArray(history)) setSpeedHistory(history);
+
+          // Auto-check for updates on launch if enabled (matching Android MainViewModel)
+          if (!settings || settings.autoCheckUpdates !== false) {
+            invokeCmd('check_github_update')
+              .then((info) => {
+                if (!mounted || !info) return;
+                setUpdateInfo(info);
+                if (info.updateAvailable) {
+                  setUpdateModalOpen(true);
+                }
+              })
+              .catch((err) => {
+                if (mounted) appendLog('Info', `Auto-update check skipped: ${String(err)}`);
+              });
+          }
+        }
+      } catch (err) {
+        if (mounted) {
+          appendLog('Warning', `Initial backend hydration error: ${String(err)}`);
+        }
+      }
+    })();
+
+    const refreshTrayOnFocus = async () => {
+      if (!mounted) return;
+      try {
+        const [srvList, status, settings] = await Promise.all([
           invokeCmd('list_servers'),
-          invokeCmd('get_settings'),
           invokeCmd('get_status'),
-          invokeCmd('get_logs'),
-          invokeCmd('get_speed_history'),
+          invokeCmd('get_settings'),
         ]);
         if (!mounted) return;
         applySettingsObject(settings);
         if (Array.isArray(srvList)) {
           setNodes(srvList);
-          if (!settings?.activeNodeId && srvList[0]) {
-            setActiveNodeId(srvList[0].id);
-            setSettingsState((prev) => ({ ...prev, activeNodeId: srvList[0].id }));
+          if (!settings?.activeNodeId && srvList[0] && !status?.activeNodeId) {
+            selectActiveNodeId(srvList[0].id);
           }
-          if (srvList.length > 0) {
-            syncAllQuotas(true);
-          }
-        }
-        if (settings && !settings.onboardingCompleted) {
-          setOnboardingOpen(true);
         }
         if (status) {
-          setConnectionStatus(status.status.toLowerCase());
-          setSessionSeconds(status.elapsedSecs || 0);
-          setLocalLanIp(status.localLanIp || '127.0.0.1');
-          if (status.activeNodeId) {
-            setActiveNodeId(status.activeNodeId);
-            setSettingsState((prev) => ({ ...prev, activeNodeId: status.activeNodeId }));
-          }
+          applyStatusSnapshot(status, { isEvent: false });
         }
-        if (Array.isArray(initLogs)) setLogs(initLogs);
-        if (Array.isArray(history)) setSpeedHistory(history);
-
-        // Auto-check for updates on launch if enabled (matching Android MainViewModel)
-        if (!settings || settings.autoCheckUpdates !== false) {
-          invokeCmd('check_github_update')
-            .then((info) => {
-              if (!mounted || !info) return;
-              setUpdateInfo(info);
-              if (info.updateAvailable) {
-                setUpdateModalOpen(true);
-              }
-            })
-            .catch((err) => {
-              if (mounted) appendLog('Info', `Auto-update check skipped: ${String(err)}`);
-            });
-        }
-      } catch (err) {
-        appendLog('Warning', `Initial backend hydration error: ${String(err)}`);
+      } catch {
+        // ignore focus refresh failure
       }
+    };
 
-      unsubs.push(
-        await listenEvent('vpn://telemetry', (payload) => {
-          if (!mounted || !payload) return;
-          const downMbps = Number(((payload.downBps * 8) / 1_000_000).toFixed(2));
-          const upMbps = Number(((payload.upBps * 8) / 1_000_000).toFixed(2));
-          setSessionSeconds(payload.elapsedSecs || 0);
-          setTotalSessionBytes({ down: payload.totalDown || 0, up: payload.totalUp || 0 });
-          setDownHistory((prev) => [...prev.slice(1), downMbps]);
-          setUpHistory((prev) => [...prev.slice(1), upMbps]);
-          if (payload.activeNodeQuotaUsedGb != null) {
-            const targetId = settingsRef.current?.activeNodeId;
-            setNodes((prev) =>
-              prev.map((n, idx) =>
-                (targetId ? n.id === targetId : idx === 0)
-                  ? { ...n, quotaUsedGB: payload.activeNodeQuotaUsedGb }
-                  : n
-              )
-            );
-          }
-        })
-      );
+    if (isTray) {
+      window.addEventListener('focus', refreshTrayOnFocus);
+    }
 
-      unsubs.push(
-        await listenEvent('vpn://quota-updated', (updatedNode) => {
-          if (!mounted || !updatedNode) return;
-          setNodes((prev) => prev.map((n) => (n.id === updatedNode.id ? { ...n, ...updatedNode } : n)));
-        })
-      );
-
-      unsubs.push(
-        await listenEvent('update://progress', (prog) => {
-          if (!mounted || !prog) return;
-          setUpdateDownloadProgress(prog);
-          if (prog.phase === 'error' || prog.phase === 'ready') {
-            setDownloadingUpdate(false);
-          }
-        })
-      );
-
-      unsubs.push(
-        await listenEvent('vpn://log', (entry) => {
-          if (!mounted || !entry || !logsStreamingRef.current) return;
-          setLogs((prev) => [...prev.slice(-499), entry]);
-        })
-      );
-
-      unsubs.push(
-        await listenEvent('vpn://status', (status) => {
-          if (!mounted || !status) return;
-          const norm = (status.status || 'Disconnected').toLowerCase();
-          setConnectionStatus(norm === 'error' ? 'disconnected' : norm);
-          setSessionSeconds(status.elapsedSecs || 0);
-          if (status.systemMode) {
-            setSettingsState((prev) => ({ ...prev, systemMode: status.systemMode }));
-          }
-          if (status.activeNodeId !== undefined) {
-            const nextId = status.activeNodeId || null;
-            setActiveNodeId(nextId);
-            setSettingsState((prev) => ({ ...prev, activeNodeId: nextId }));
-          }
-          if (status.localLanIp) setLocalLanIp(status.localLanIp);
-          if (norm === 'connected') {
-            setConnectionError(status.message ? String(status.message) : '');
-          }
-          if (norm === 'disconnected') {
-            setDownHistory(Array(14).fill(0));
-            setUpHistory(Array(14).fill(0));
-            setSettingsNeedsReconnect(false);
-          }
-          if (status.status === 'Error' && status.message) {
-            setConnectionError(String(status.message));
-          }
-        })
-      );
-
-      unsubs.push(
-        await listenEvent('vpn://ping-updated', (res) => {
-          if (!mounted || !res) return;
-          setNodes((prev) =>
-            prev.map((n) =>
-              n.id === res.id ? { ...n, ping: res.pingMs ?? null, online: Boolean(res.online) } : n
-            )
-          );
-        })
-      );
-
-      unsubs.push(
-        await listenEvent('speedtest://progress', (prog) => {
-          if (!mounted || !prog) return;
-          setSpeedTestProgress(prog);
-        })
-      );
-    })();
-
-    const quotaTimer = setInterval(() => {
-      syncAllQuotas(false);
-    }, 60000);
+    const quotaTimer = isTray
+      ? null
+      : setInterval(() => {
+          syncAllQuotas(false);
+        }, 60000);
 
     return () => {
       mounted = false;
-      clearInterval(quotaTimer);
+      if (isTray) {
+        window.removeEventListener('focus', refreshTrayOnFocus);
+      }
+      if (quotaTimer) clearInterval(quotaTimer);
       unsubs.forEach((u) => typeof u === 'function' && u());
     };
-  }, [applySettingsObject, appendLog, syncAllQuotas]);
+  }, [isTray, applySettingsObject, applyStatusSnapshot, selectActiveNodeId, appendLog, syncAllQuotas]);
 
   const activeNode = useMemo(
     () => nodes.find((n) => n.id === activeNodeId) || nodes[0] || null,
@@ -889,27 +1140,44 @@ function MetroProvider({ children }) {
   const persistSettingsPatch = useCallback(
     async (patch, options = {}) => {
       const { reconnect = false, affectsTunnel = true } = options;
+      const prevSettings = settingsRef.current;
       const next = {
-        ...settingsRef.current,
-        activeNodeId,
+        ...prevSettings,
+        activeNodeId: activeNodeIdRef.current ?? prevSettings.activeNodeId,
         ...patch,
         socksPort: 10808,
         httpPort: 10809,
       };
       applySettingsObject(next);
-      if (connectionStatus === 'connected' && affectsTunnel && !reconnect) {
+      if (connectionStatusRef.current === 'connected' && affectsTunnel && !reconnect) {
         setSettingsNeedsReconnect(true);
       }
       if (IN_TAURI) {
         try {
           await invokeCmd('update_settings', { settings: next, reconnect });
           if (reconnect) setSettingsNeedsReconnect(false);
+          return true;
         } catch (err) {
-          pushToast(`Settings error: ${String(err)}`, 'amber');
+          applySettingsObject(prevSettings);
+          const msg = String(err);
+          if (msg.includes('ADMIN_REQUIRED')) {
+            if (isTray) {
+              setConnectionError('Administrator privileges required for TUN Mode.');
+              showMainWindowFromTray();
+            } else {
+              setPendingTunNodeId(activeNodeIdRef.current || activeNode?.id || null);
+              setAdminModalOpen(true);
+            }
+          } else {
+            if (reconnect) setConnectionError(msg);
+            pushToast(`Settings error: ${msg}`, 'amber');
+          }
+          return false;
         }
       }
+      return true;
     },
-    [activeNodeId, connectionStatus, applySettingsObject, pushToast]
+    [isTray, activeNode, applySettingsObject, pushToast]
   );
 
   const applySettingsAndReconnect = useCallback(async () => {
@@ -921,10 +1189,21 @@ function MetroProvider({ children }) {
       await invokeCmd('reconnect_active');
       setSettingsNeedsReconnect(false);
     } catch (err) {
-      setConnectionError(String(err));
-      pushToast(`Reconnect failed: ${String(err)}`, 'amber');
+      const msg = String(err);
+      if (msg.includes('ADMIN_REQUIRED')) {
+        if (isTray) {
+          setConnectionError('Administrator privileges required for TUN Mode.');
+          showMainWindowFromTray();
+        } else {
+          setPendingTunNodeId(activeNodeIdRef.current || activeNode?.id || null);
+          setAdminModalOpen(true);
+        }
+      } else {
+        setConnectionError(msg);
+        pushToast(`Reconnect failed: ${msg}`, 'amber');
+      }
     }
-  }, [pushToast]);
+  }, [isTray, activeNode, pushToast]);
 
   const resetSettingsToDefault = useCallback(async () => {
     if (!IN_TAURI) {
@@ -934,37 +1213,40 @@ function MetroProvider({ children }) {
     try {
       const fresh = await invokeCmd('reset_settings');
       applySettingsObject(fresh);
-      if (connectionStatus === 'connected') setSettingsNeedsReconnect(true);
+      if (connectionStatusRef.current === 'connected') setSettingsNeedsReconnect(true);
     } catch (err) {
       pushToast(`Reset failed: ${String(err)}`, 'amber');
     }
-  }, [connectionStatus, applySettingsObject, pushToast]);
+  }, [applySettingsObject, pushToast]);
 
   const completeOnboarding = useCallback(
     async (openImportTab = null) => {
-      await persistSettingsPatch({ onboardingCompleted: true }, { affectsTunnel: false });
       setOnboardingOpen(false);
       if (openImportTab) {
         setAddModalTab(openImportTab);
         setAddModalOpen(true);
       }
+      await persistSettingsPatch({ onboardingCompleted: true }, { affectsTunnel: false });
     },
     [persistSettingsPatch]
   );
 
   const syncNodeQuota = useCallback(
     async (nodeId, silent = false) => {
-      if (!nodeId || !IN_TAURI) return;
+      if (!nodeId || !IN_TAURI) return { ok: true };
       setSyncingQuotaIds((prev) => ({ ...prev, [nodeId]: true }));
       try {
         const updated = await invokeCmd('sync_node_quota', { id: nodeId });
         if (updated) {
           setNodes((prev) => prev.map((n) => (n.id === updated.id ? { ...n, ...updated } : n)));
         }
+        return { ok: true };
       } catch (err) {
+        const msg = String(err);
         if (!silent) {
-          pushToast(`Quota sync: ${String(err)}`, 'amber');
+          pushToast(`Quota sync: ${msg}`, 'amber');
         }
+        return { ok: false, error: msg };
       } finally {
         setSyncingQuotaIds((prev) => {
           const copy = { ...prev };
@@ -980,19 +1262,35 @@ function MetroProvider({ children }) {
     async (nodeId, forcedMode) => {
       const target = nodes.find((n) => n.id === nodeId);
       if (!target) {
-        setAddModalTab('uri');
-        setAddModalOpen(true);
+        if (isTray) {
+          await showMainWindowFromTray();
+        } else {
+          setAddModalTab('uri');
+          setAddModalOpen(true);
+        }
         return;
       }
+
       const modeToUse = forcedMode || settingsRef.current.systemMode;
+      if (
+        nodeId === activeNodeIdRef.current &&
+        (connectionStatusRef.current === 'connected' || connectionStatusRef.current === 'connecting') &&
+        (!forcedMode || forcedMode === settingsRef.current.systemMode)
+      ) {
+        return;
+      }
+
+      const reqId = ++connectReqIdRef.current;
       setConnectionError('');
-      setActiveNodeId(nodeId);
-      setSettingsState((prev) => ({ ...prev, activeNodeId: nodeId }));
+      selectActiveNodeId(nodeId);
+      connectionStatusRef.current = 'connecting';
       setConnectionStatus('connecting');
       setSettingsNeedsReconnect(false);
 
       if (!IN_TAURI) {
         setTimeout(() => {
+          if (connectReqIdRef.current !== reqId) return;
+          connectionStatusRef.current = 'connected';
           setConnectionStatus('connected');
           setSessionSeconds(1);
         }, 500);
@@ -1002,40 +1300,56 @@ function MetroProvider({ children }) {
       try {
         await invokeCmd('connect_server', { id: nodeId, mode: modeToUse });
       } catch (err) {
+        if (connectReqIdRef.current !== reqId) return;
         const msg = String(err);
+        connectionStatusRef.current = 'disconnected';
         setConnectionStatus('disconnected');
         if (msg.includes('ADMIN_REQUIRED')) {
-          setPendingTunNodeId(nodeId);
-          setAdminModalOpen(true);
+          if (isTray) {
+            setConnectionError('Administrator privileges required for TUN Mode. Switch to Proxy or elevate in main window.');
+            await showMainWindowFromTray();
+          } else {
+            setPendingTunNodeId(nodeId);
+            setAdminModalOpen(true);
+          }
         } else {
           setConnectionError(msg);
           pushToast(`Connection failed: ${msg}`, 'amber');
         }
       }
     },
-    [nodes, pushToast]
+    [nodes, isTray, selectActiveNodeId, pushToast]
   );
 
   const toggleConnection = useCallback(async () => {
-    if (connectionStatus === 'connected' || connectionStatus === 'connecting') {
+    if (connectionStatusRef.current === 'connected' || connectionStatusRef.current === 'connecting') {
+      connectReqIdRef.current += 1;
       if (IN_TAURI) {
         try {
           await invokeCmd('disconnect');
         } catch (err) {
-          pushToast(`Disconnect error: ${String(err)}`, 'amber');
+          const msg = String(err);
+          setConnectionError(msg);
+          pushToast(`Disconnect error: ${msg}`, 'amber');
         }
       }
       setConnectionError('');
+      connectionStatusRef.current = 'disconnected';
       setConnectionStatus('disconnected');
       setSessionSeconds(0);
+      setDownHistory(Array(14).fill(0));
+      setUpHistory(Array(14).fill(0));
+      setTotalSessionBytes({ down: 0, up: 0 });
       setSettingsNeedsReconnect(false);
     } else if (activeNode) {
       await connectToNode(activeNode.id, settingsRef.current.systemMode);
+    } else if (isTray) {
+      await showMainWindowFromTray();
     } else {
       setAddModalTab('uri');
       setAddModalOpen(true);
     }
-  }, [connectionStatus, activeNode, connectToNode, pushToast]);
+  }, [activeNode, isTray, connectToNode, pushToast]);
 
   const toggleStarNode = useCallback(
     async (nodeId) => {
@@ -1054,39 +1368,45 @@ function MetroProvider({ children }) {
   const deleteNode = useCallback(
     async (nodeId) => {
       const target = nodes.find((n) => n.id === nodeId);
-      const deletingActive = activeNodeId === nodeId;
+      const deletingActive = activeNodeIdRef.current === nodeId;
       if (IN_TAURI) {
         try {
           const updated = await invokeCmd('delete_server', { id: nodeId });
           setNodes(updated);
           if (deletingActive) {
             const nextId = updated[0]?.id || null;
-            setActiveNodeId(nextId);
-            setSettingsState((prev) => ({ ...prev, activeNodeId: nextId }));
-            if (connectionStatus === 'connected' || connectionStatus === 'connecting') {
+            selectActiveNodeId(nextId);
+            if (connectionStatusRef.current === 'connected' || connectionStatusRef.current === 'connecting') {
+              connectionStatusRef.current = 'disconnected';
               setConnectionStatus('disconnected');
               setSessionSeconds(0);
+              setDownHistory(Array(14).fill(0));
+              setUpHistory(Array(14).fill(0));
+              setTotalSessionBytes({ down: 0, up: 0 });
               setSettingsNeedsReconnect(false);
             }
           }
           pushToast(`Removed ${target?.name || 'node'}`, 'neutral');
-          return;
+          return { ok: true };
         } catch (err) {
-          pushToast(String(err), 'amber');
-          return;
+          const msg = String(err);
+          pushToast(msg, 'amber');
+          return { ok: false, error: msg };
         }
       }
       const remaining = nodes.filter((n) => n.id !== nodeId);
       setNodes(remaining);
       if (deletingActive) {
-        setActiveNodeId(remaining[0]?.id || null);
-        if (connectionStatus === 'connected' || connectionStatus === 'connecting') {
+        selectActiveNodeId(remaining[0]?.id || null);
+        if (connectionStatusRef.current === 'connected' || connectionStatusRef.current === 'connecting') {
+          connectionStatusRef.current = 'disconnected';
           setConnectionStatus('disconnected');
           setSessionSeconds(0);
         }
       }
+      return { ok: true };
     },
-    [nodes, activeNodeId, connectionStatus, pushToast]
+    [nodes, selectActiveNodeId, pushToast]
   );
 
   const updateNodeDetails = useCallback(
@@ -1097,40 +1417,100 @@ function MetroProvider({ children }) {
         try {
           const saved = await invokeCmd('update_server', updated);
           setNodes((prev) => prev.map((n) => (n.id === saved.id ? saved : n)));
-          if (sniChanged && activeNodeId === saved.id && connectionStatus === 'connected') {
+          if (sniChanged && activeNodeIdRef.current === saved.id && connectionStatusRef.current === 'connected') {
             setSettingsNeedsReconnect(true);
           }
           pushToast(`Updated ${saved.name}`, 'success');
-          return;
+          return { ok: true };
         } catch (err) {
-          pushToast(String(err), 'amber');
-          return;
+          const msg = String(err);
+          pushToast(msg, 'amber');
+          return { ok: false, error: msg };
         }
       }
       setNodes((prev) => prev.map((n) => (n.id === updated.id ? { ...n, ...updated } : n)));
+      return { ok: true };
     },
-    [nodes, activeNodeId, connectionStatus, pushToast]
+    [nodes, pushToast]
   );
 
   const testAllPings = useCallback(async () => {
-    if (testingAllPings || nodes.length === 0) return;
+    if (testingAllPings || nodes.length === 0) return { ok: true };
     setTestingAllPings(true);
+    setFailedPingIds({});
     if (IN_TAURI) {
       try {
-        await invokeCmd('ping_all_servers');
+        const results = await invokeCmd('ping_all_servers');
+        if (Array.isArray(results)) {
+          const failedMap = {};
+          results.forEach((r) => {
+            if (r && (r.pingMs == null || !r.online)) {
+              failedMap[r.id] = true;
+            }
+          });
+          setFailedPingIds(failedMap);
+        }
         invokeCmd('sync_all_quotas')
           .then((list) => Array.isArray(list) && setNodes(list))
           .catch(() => {});
         pushToast('Latency & 3x-ui quota probe complete', 'success');
+        return { ok: true };
       } catch (err) {
-        pushToast(`Ping failed: ${String(err)}`, 'amber');
+        const msg = String(err);
+        pushToast(`Ping failed: ${msg}`, 'amber');
+        return { ok: false, error: msg };
       } finally {
         setTestingAllPings(false);
       }
     } else {
       setTimeout(() => setTestingAllPings(false), 600);
+      return { ok: true };
     }
   }, [testingAllPings, nodes.length, pushToast]);
+
+  const startSpeedTest = useCallback(
+    async (testNode) => {
+      if (speedTestActive || !testNode) return;
+      setSpeedTestError('');
+      if (!IN_TAURI) {
+        setSpeedTestError('Speed test requires the Windows desktop backend.');
+        return;
+      }
+
+      setSpeedTestActive(true);
+      setSpeedTestProgress(null);
+      setSpeedTestPhase('ping');
+      setSpeedTestGauge({ speed: 0, fraction: 0.06 });
+      setSpeedTestMetrics({ ping: testNode.ping ?? 0, jitter: 0, download: 0, upload: 0 });
+
+      try {
+        const entry = await invokeCmd('run_speed_test', { serverId: testNode.id });
+        setSpeedTestPhase('complete');
+        setSpeedTestGauge({
+          speed: entry.download,
+          fraction: speedToGaugeFraction(entry.download),
+        });
+        setSpeedTestMetrics({
+          ping: entry.ping,
+          jitter: entry.jitter,
+          download: entry.download,
+          upload: entry.upload,
+        });
+        setSpeedHistory((prev) => [entry, ...prev].slice(0, 10));
+        pushToast(`Speed test complete: ↓ ${entry.download} / ↑ ${entry.upload} Mbps`, 'success');
+      } catch (err) {
+        const msg = String(err);
+        setSpeedTestProgress(null);
+        setSpeedTestPhase('ready');
+        setSpeedTestGauge({ speed: 0, fraction: 0.06 });
+        setSpeedTestError(msg);
+        pushToast(`Speed test failed: ${msg}`, 'amber');
+      } finally {
+        setSpeedTestActive(false);
+      }
+    },
+    [speedTestActive, pushToast]
+  );
 
   const syncAllSubscriptions = useCallback(async () => {
     if (!IN_TAURI) return;
@@ -1148,6 +1528,7 @@ function MetroProvider({ children }) {
   const checkForUpdates = useCallback(async () => {
     if (checkingUpdate) return;
     setCheckingUpdate(true);
+    setUpdateCheckError('');
     try {
       if (!IN_TAURI) {
         const mockInfo = {
@@ -1159,6 +1540,7 @@ function MetroProvider({ children }) {
           assetName: `Metrovpn_${APP_VERSION}_x64-setup.exe`,
           title: `Metrovpn v${APP_VERSION}`,
           message: 'You are running the latest version of Metrovpn for Windows.',
+          mandatory: false,
         };
         setUpdateInfo(mockInfo);
         pushToast(`You are on the latest version (v${APP_VERSION})`, 'success');
@@ -1177,7 +1559,9 @@ function MetroProvider({ children }) {
         info.updateAvailable ? 'amber' : 'success'
       );
     } catch (err) {
-      pushToast(`Update check failed: ${String(err)}`, 'amber');
+      const msg = String(err);
+      setUpdateCheckError(msg);
+      pushToast(`Update check failed: ${msg}`, 'amber');
     } finally {
       setCheckingUpdate(false);
     }
@@ -1224,23 +1608,29 @@ function MetroProvider({ children }) {
         try {
           const elevated = await invokeCmd('is_admin');
           if (!elevated) {
-            setPendingTunNodeId(activeNode?.id || null);
+            setPendingTunNodeId(null);
             setAdminModalOpen(true);
-            return;
+            return false;
           }
         } catch {
-          // ignore
+          // fallback to backend ADMIN_REQUIRED check
         }
       }
-      await persistSettingsPatch({ systemMode: next }, { reconnect: connectionStatus === 'connected' });
-      pushToast(
-        next === 'TUN'
-          ? 'TUN Mode selected (Wintun NIC)'
-          : 'System Proxy selected (127.0.0.1:10809)',
-        'neutral'
+      const ok = await persistSettingsPatch(
+        { systemMode: next },
+        { reconnect: connectionStatusRef.current === 'connected' }
       );
+      if (ok) {
+        pushToast(
+          next === 'TUN'
+            ? 'TUN Mode selected (Wintun NIC)'
+            : 'System Proxy selected (127.0.0.1:10809)',
+          'neutral'
+        );
+      }
+      return ok;
     },
-    [activeNode, connectionStatus, persistSettingsPatch, pushToast]
+    [persistSettingsPatch, pushToast]
   );
 
   const openAddModal = useCallback((tab = 'uri') => {
@@ -1283,7 +1673,7 @@ function MetroProvider({ children }) {
       const nextApps = settingsRef.current.windowsApps.map((a) =>
         a.id === appId ? { ...a, bypassed: !a.bypassed } : a
       );
-      await persistSettingsPatch({ windowsApps: nextApps });
+      await persistSettingsPatch({ windowsApps: nextApps }, { affectsTunnel: false });
     },
     [persistSettingsPatch]
   );
@@ -1291,22 +1681,22 @@ function MetroProvider({ children }) {
   const scanWindowsApps = useCallback(async () => {
     if (!IN_TAURI) return;
     setScanningApps(true);
+    setAppsError('');
     try {
       const scanned = await invokeCmd('scan_windows_apps');
       if (Array.isArray(scanned)) {
-        applySettingsObject({ ...settingsRef.current, windowsApps: scanned });
+        syncWindowsAppsLocal(scanned);
       }
     } catch (err) {
-      pushToast(`App scan error: ${String(err)}`, 'amber');
+      const msg = String(err);
+      setAppsError(msg);
+      pushToast(`App scan error: ${msg}`, 'amber');
     } finally {
       setScanningApps(false);
     }
-  }, [applySettingsObject, pushToast]);
+  }, [syncWindowsAppsLocal, pushToast]);
 
-  const setSystemMode = useCallback(
-    (mode) => persistSettingsPatch({ systemMode: mode }, { reconnect: connectionStatus === 'connected' }),
-    [persistSettingsPatch, connectionStatus]
-  );
+  const setSystemMode = useCallback((mode) => toggleSystemMode(mode), [toggleSystemMode]);
 
   const resolvedActiveNodeId = activeNode?.id || activeNodeId || null;
 
@@ -1315,6 +1705,7 @@ function MetroProvider({ children }) {
     ...settingsState,
     settings: settingsState,
 
+    isTray,
     activeRoute,
     setActiveRoute,
     railExpanded,
@@ -1333,12 +1724,15 @@ function MetroProvider({ children }) {
     activeNode,
     activeNodeId: resolvedActiveNodeId,
     setActiveNodeId,
+    selectActiveNodeId,
     connectToNode,
     toggleStarNode,
     deleteNode,
     updateNodeDetails,
     testingAllPings,
     testAllPings,
+    failedPingIds,
+    setFailedPingIds,
     syncNodeQuota,
     syncAllQuotas,
     syncingQuotaIds,
@@ -1350,6 +1744,13 @@ function MetroProvider({ children }) {
     speedTestActive,
     setSpeedTestActive,
     speedTestProgress,
+    setSpeedTestProgress,
+    speedTestPhase,
+    speedTestError,
+    setSpeedTestError,
+    speedTestGauge,
+    speedTestMetrics,
+    startSpeedTest,
     speedHistory,
     setSpeedHistory,
     clearSpeedHistory,
@@ -1361,6 +1762,8 @@ function MetroProvider({ children }) {
     syncAllSubscriptions,
     checkForUpdates,
     checkingUpdate,
+    updateCheckError,
+    setUpdateCheckError,
     updateInfo,
     updateModalOpen,
     setUpdateModalOpen,
@@ -1377,11 +1780,14 @@ function MetroProvider({ children }) {
     toggleSystemMode,
     setTunnelProfile: (v) => persistSettingsPatch({ tunnelProfile: v }),
     setLanProxySharing: (v) => persistSettingsPatch({ lanProxySharing: v }),
-    setSplitTunneling: (v) => persistSettingsPatch({ splitTunneling: v }),
-    setWindowsApps: (apps) => persistSettingsPatch({ windowsApps: apps }),
+    setSplitTunneling: (v) => persistSettingsPatch({ splitTunneling: v }, { affectsTunnel: false }),
+    setWindowsApps: (apps) => persistSettingsPatch({ windowsApps: apps }, { affectsTunnel: false }),
+    syncWindowsAppsLocal,
     toggleWindowsAppBypass,
     scanWindowsApps,
     scanningApps,
+    appsError,
+    setAppsError,
     setBypassLan: (v) => persistSettingsPatch({ bypassLan: v }),
     setDnsResolver: (v) => persistSettingsPatch({ dnsResolver: v }),
     setCustomDohUrl: (v) => persistSettingsPatch({ customDohUrl: v }),
@@ -1409,7 +1815,9 @@ function MetroProvider({ children }) {
     adminModalOpen,
     setAdminModalOpen,
     pendingTunNodeId,
+    setPendingTunNodeId,
     logs,
+    clearLogs,
     logsStreaming,
     setLogsStreaming,
     appendLog,
@@ -1596,7 +2004,22 @@ function Titlebar() {
     setQrModalOpen,
     setOnboardingOpen,
     minimizeToTray,
+    closeToTray,
   } = useMetro();
+
+  const handleCloseClick = async () => {
+    if (closeToTray) {
+      await minimizeToTray();
+    } else if (IN_TAURI) {
+      try {
+        await invokeCmd('quit_app');
+      } catch {
+        await minimizeToTray();
+      }
+    } else {
+      await minimizeToTray();
+    }
+  };
 
   return (
     <header
@@ -1641,7 +2064,7 @@ function Titlebar() {
           type="button"
           onClick={() => openAddModal('uri')}
           title="Paste VLESS / VMess Config"
-          className="h-[28px] px-2.5 rounded-full flex items-center gap-1 text-[11.5px] font-semibold cursor-pointer transition-colors duration-150 hover:bg-[#5C4341]"
+          className="h-[28px] px-2.5 rounded-full flex items-center gap-1 text-[11.5px] font-semibold cursor-pointer transition-colors duration-150 metro-btn-taupe"
           style={{
             backgroundColor: COLORS.taupe,
             color: COLORS.textPrimary,
@@ -1657,7 +2080,7 @@ function Titlebar() {
           type="button"
           onClick={() => setQrModalOpen(true)}
           title="Scan QR (Snip Screen or Camera)"
-          className="w-[28px] h-[28px] rounded-full flex items-center justify-center cursor-pointer transition-colors duration-150 hover:bg-[#322628]"
+          className="w-[28px] h-[28px] rounded-full flex items-center justify-center cursor-pointer transition-colors duration-150 metro-btn-surface"
           style={{
             ...GLASS_CARD,
             color: COLORS.textPrimary,
@@ -1670,7 +2093,7 @@ function Titlebar() {
           type="button"
           onClick={() => setOnboardingOpen(true)}
           title="Step-by-Step Setup Guide"
-          className="w-[28px] h-[28px] rounded-full flex items-center justify-center cursor-pointer transition-colors duration-150 hover:bg-[#322628]"
+          className="w-[28px] h-[28px] rounded-full flex items-center justify-center cursor-pointer transition-colors duration-150 metro-btn-surface"
           style={{
             ...GLASS_CARD,
             color: COLORS.amber,
@@ -1685,19 +2108,19 @@ function Titlebar() {
           <button
             type="button"
             title="Minimize"
+            aria-label="Minimize"
             onClick={() => windowMinimize()}
-            className="w-7 h-7 rounded-[7px] flex items-center justify-center cursor-pointer transition-colors duration-150 hover:bg-[#2A2022]"
-            style={{ color: COLORS.textMuted }}
+            className="w-7 h-7 rounded-[7px] flex items-center justify-center cursor-pointer transition-colors duration-150 text-[#B2A1A2] hover:bg-[#2A2022] hover:text-[#F4ECEC]"
           >
             <Minus className="w-3.5 h-3.5" />
           </button>
 
           <button
             type="button"
-            title="Hide to System Tray"
-            onClick={minimizeToTray}
-            className="w-7 h-7 rounded-[7px] flex items-center justify-center cursor-pointer transition-colors duration-150 hover:bg-[#9B0A12] hover:text-[#F4ECEC]"
-            style={{ color: COLORS.textMuted }}
+            title={closeToTray ? 'Hide to System Tray' : 'Quit Metrovpn'}
+            aria-label={closeToTray ? 'Hide to System Tray' : 'Quit Metrovpn'}
+            onClick={handleCloseClick}
+            className="w-7 h-7 rounded-[7px] flex items-center justify-center cursor-pointer transition-colors duration-150 text-[#B2A1A2] hover:bg-[#9B0A12] hover:text-[#F4ECEC]"
           >
             <X className="w-3.5 h-3.5" />
           </button>
@@ -1753,10 +2176,11 @@ function NavigationRail() {
             <button
               key={item.id}
               type="button"
+              data-active={active ? 'true' : 'false'}
               onClick={() => setActiveRoute(item.id)}
               title={item.label}
               aria-label={item.label}
-              className="relative w-full py-2 rounded-[14px] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors duration-150 hover:bg-[#2F2325]"
+              className="relative w-full py-2 rounded-[14px] flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors duration-150 metro-nav-btn"
               style={{
                 backgroundColor: active ? COLORS.crimson : 'transparent',
                 color: active ? COLORS.textPrimary : COLORS.textMuted,
@@ -1801,7 +2225,7 @@ function NavigationRail() {
               ? 'TUN Mode Active (All PC apps & games • Default Admin) — Click to switch to System Proxy'
               : 'System Proxy Mode Active (Browsers & chat apps) — Click to switch to TUN Mode'
           }
-          className="w-full rounded-[14px] py-2 flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors duration-150"
+          className="w-full rounded-[14px] py-2 flex flex-col items-center justify-center gap-0.5 cursor-pointer metro-card-hover"
           style={
             systemMode === 'TUN'
               ? GLASS_ACTIVE
@@ -1837,6 +2261,7 @@ function HomeScreen() {
     upHistory,
     tunnelProfile,
     systemMode,
+    lanProxySharing,
     localLanIp,
     socksPort,
     setActiveRoute,
@@ -1850,6 +2275,13 @@ function HomeScreen() {
   } = useMetro();
 
   const [copiedProxy, setCopiedProxy] = useState(false);
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   const isConnected = connectionStatus === 'connected';
   const isConnecting = connectionStatus === 'connecting';
@@ -1862,12 +2294,19 @@ function HomeScreen() {
   const downGeo = useMemo(() => buildSparklineGeometry(smoothDownSeries, 180, 28, 6, 7), [smoothDownSeries]);
   const upGeo = useMemo(() => buildSparklineGeometry(smoothUpSeries, 180, 28, 6, 7), [smoothUpSeries]);
 
+  const proxyHost = lanProxySharing ? localLanIp : '127.0.0.1';
+  const proxyAddr = `${proxyHost}:${socksPort || 10808}`;
+
   const handleCopyLocalProxy = async () => {
-    const addr = `${localLanIp}:${socksPort || 10808}`;
-    await copyClipboard(addr);
-    setCopiedProxy(true);
-    pushToast(`Copied local SOCKS5 proxy ${addr}`, 'success');
-    setTimeout(() => setCopiedProxy(false), 1800);
+    const ok = await copyClipboard(proxyAddr);
+    if (ok) {
+      setCopiedProxy(true);
+      pushToast(`Copied local SOCKS5 proxy ${proxyAddr}`, 'success');
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = setTimeout(() => setCopiedProxy(false), 1800);
+    } else {
+      setConnectionError('Could not copy proxy address to clipboard.');
+    }
   };
 
   return (
@@ -1959,6 +2398,7 @@ function HomeScreen() {
               <button
                 type="button"
                 onClick={() => setConnectionError('')}
+                aria-label="Dismiss error"
                 className="w-5 h-5 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/25"
                 style={{ color: COLORS.textMuted }}
               >
@@ -1973,7 +2413,7 @@ function HomeScreen() {
             <button
               type="button"
               onClick={() => openAddModal('uri')}
-              className="h-[28px] px-3 rounded-full text-[11px] font-semibold cursor-pointer transition-colors duration-150 hover:bg-[#5C4341]"
+              className="h-[28px] px-3 rounded-full text-[11px] font-semibold cursor-pointer transition-colors duration-150 metro-btn-taupe"
               style={{ backgroundColor: COLORS.taupe, color: COLORS.textPrimary, border: '1px solid rgba(255,200,196,0.2)' }}
             >
               + Add Config
@@ -1981,7 +2421,7 @@ function HomeScreen() {
             <button
               type="button"
               onClick={() => setQrModalOpen(true)}
-              className="h-[28px] px-3 rounded-full text-[11px] font-semibold cursor-pointer transition-colors duration-150 hover:bg-[#2A2324]"
+              className="h-[28px] px-3 rounded-full text-[11px] font-semibold cursor-pointer transition-colors duration-150 metro-btn-surface"
               style={{ ...GLASS_INSET, color: COLORS.textPrimary }}
             >
               Scan QR
@@ -1989,7 +2429,7 @@ function HomeScreen() {
             <button
               type="button"
               onClick={() => setOnboardingOpen(true)}
-              className="h-[28px] px-3 rounded-full text-[11px] font-semibold cursor-pointer transition-colors duration-150 hover:bg-[#2A2324]"
+              className="h-[28px] px-3 rounded-full text-[11px] font-semibold cursor-pointer transition-colors duration-150 metro-btn-surface"
               style={{ ...GLASS_INSET, color: COLORS.amber }}
             >
               Setup Guide
@@ -2152,10 +2592,11 @@ function HomeScreen() {
         onClick={() => (activeNode ? setActiveRoute('servers') : openAddModal('uri'))}
         onKeyDown={(e) => {
           if (e.key === 'Enter' || e.key === ' ') {
+            if (e.key === ' ') e.preventDefault();
             activeNode ? setActiveRoute('servers') : openAddModal('uri');
           }
         }}
-        className="rounded-[18px] p-3.5 cursor-pointer flex flex-col gap-2 transition-colors duration-150 hover:border-[#FF7369]"
+        className="rounded-[18px] p-3.5 cursor-pointer flex flex-col gap-2 metro-card-hover"
         style={GLASS_ACTIVE}
       >
         <div className="flex items-center justify-between gap-2">
@@ -2236,11 +2677,12 @@ function HomeScreen() {
         <button
           type="button"
           onClick={handleCopyLocalProxy}
-          className="h-[30px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors duration-150 hover:bg-[#5C4341] shrink-0"
+          title={`Copy ${proxyAddr}`}
+          className="h-[30px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors duration-150 metro-btn-taupe shrink-0"
           style={{ backgroundColor: COLORS.taupe, color: COLORS.textPrimary, border: '1px solid #634947' }}
         >
           {copiedProxy ? <Check className="w-3.5 h-3.5" style={{ color: COLORS.mint }} /> : <Copy className="w-3.5 h-3.5" />}
-          <span>{copiedProxy ? 'Copied' : ':10808 / :10809'}</span>
+          <span>{copiedProxy ? 'Copied!' : ':10808 / :10809'}</span>
         </button>
       </div>
     </motion.div>
@@ -2250,7 +2692,7 @@ function HomeScreen() {
 // ============================================================================
 // SMOOTH DATA USAGE / QUOTA PROGRESS BAR (No Crazy Zigzag!)
 // ============================================================================
-function WavyQuotaBar({ usedGB, totalGB, isConnectedCard }) {
+function WavyQuotaBar({ usedGB, totalGB, isConnectedCard, hasQuotaSynced = false }) {
   const [hovered, setHovered] = useState(false);
   const hasLimit = totalGB > 0;
   const pct = hasLimit
@@ -2290,8 +2732,10 @@ function WavyQuotaBar({ usedGB, totalGB, isConnectedCard }) {
             <>
               {' '}• <span style={{ color: COLORS.mint }}>{remainingGB.toFixed(1)} GB</span> left
             </>
-          ) : (
+          ) : hasQuotaSynced ? (
             ' • 3x-ui Unlimited Plan'
+          ) : (
+            ' • Not synced yet'
           )}
         </div>
       )}
@@ -2313,6 +2757,8 @@ function ServersScreen() {
     deleteNode,
     testingAllPings,
     testAllPings,
+    failedPingIds,
+    setFailedPingIds,
     syncNodeQuota,
     syncAllQuotas,
     syncingQuotaIds,
@@ -2325,7 +2771,18 @@ function ServersScreen() {
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedFilter, setSelectedFilter] = useState('all');
   const [openMenuId, setOpenMenuId] = useState(null);
+  const [pingingIds, setPingingIds] = useState({});
+  const [copiedNodeId, setCopiedNodeId] = useState(null);
+  const [serverActionError, setServerActionError] = useState('');
   const searchInputRef = useRef(null);
+  const pingingIdsRef = useRef({});
+  const copyTimerRef = useRef(null);
+
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+    };
+  }, []);
 
   useEffect(() => {
     if (nodes.length > 0) {
@@ -2398,19 +2855,61 @@ function ServersScreen() {
 
   const onlineCount = nodes.filter((n) => n.online).length;
 
+  const handleTestAllPings = async () => {
+    setServerActionError('');
+    const res = await testAllPings();
+    if (res && !res.ok && res.error) {
+      setServerActionError(`Ping failed: ${res.error}`);
+    }
+  };
+
   const handleSinglePing = async (e, nodeId) => {
     e.stopPropagation();
-    if (!IN_TAURI) return;
+    if (!IN_TAURI || testingAllPings || pingingIdsRef.current[nodeId]) return;
+    setServerActionError('');
+    pingingIdsRef.current[nodeId] = true;
+    setPingingIds((prev) => ({ ...prev, [nodeId]: true }));
+    setFailedPingIds((prev) => {
+      if (!prev[nodeId]) return prev;
+      const next = { ...prev };
+      delete next[nodeId];
+      return next;
+    });
     try {
-      await invokeCmd('ping_server', { id: nodeId });
+      const res = await invokeCmd('ping_server', { id: nodeId });
+      if (!res?.online || res?.pingMs == null) {
+        setFailedPingIds((prev) => ({ ...prev, [nodeId]: true }));
+      }
     } catch (err) {
-      pushToast(String(err), 'amber');
+      const msg = String(err);
+      setFailedPingIds((prev) => ({ ...prev, [nodeId]: true }));
+      setServerActionError(`Ping failed: ${msg}`);
+      pushToast(msg, 'amber');
+    } finally {
+      delete pingingIdsRef.current[nodeId];
+      setPingingIds((prev) => {
+        const next = { ...prev };
+        delete next[nodeId];
+        return next;
+      });
     }
   };
 
   const handleSyncQuota = async (e, nodeId) => {
     e.stopPropagation();
-    await syncNodeQuota(nodeId, false);
+    setServerActionError('');
+    const res = await syncNodeQuota(nodeId, false);
+    if (res && !res.ok && res.error) {
+      setServerActionError(`Quota sync failed: ${res.error}`);
+    }
+  };
+
+  const handleDeleteNode = async (nodeId) => {
+    setServerActionError('');
+    const res = await deleteNode(nodeId);
+    if (res && !res.ok && res.error) {
+      setServerActionError(`Could not remove server: ${res.error}`);
+    }
   };
 
   return (
@@ -2479,7 +2978,7 @@ function ServersScreen() {
       >
         <div className="flex flex-wrap items-center gap-2.5">
           <div
-            className="flex-1 min-w-[230px] h-[40px] rounded-full px-4 flex items-center gap-2.5 transition-colors focus-within:border-[#FF7369]"
+            className="flex-1 min-w-[230px] h-[40px] rounded-full px-4 flex items-center gap-2.5 metro-input-focus"
             style={GLASS_INSET}
           >
             <Search className="w-4 h-4 shrink-0" style={{ color: COLORS.textMuted }} />
@@ -2503,9 +3002,9 @@ function ServersScreen() {
           <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={testAllPings}
+              onClick={handleTestAllPings}
               disabled={testingAllPings}
-              className="h-[34px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors duration-150 hover:bg-[#5C4341] disabled:opacity-70"
+              className="h-[34px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors duration-150 metro-btn-taupe disabled:opacity-70"
               style={{ backgroundColor: COLORS.taupe, color: COLORS.textPrimary, border: '1px solid rgba(255,200,196,0.2)' }}
             >
               <Zap className={`w-3.5 h-3.5 ${testingAllPings ? 'animate-pulse' : ''}`} style={{ color: COLORS.amber }} />
@@ -2514,8 +3013,9 @@ function ServersScreen() {
 
             <button
               type="button"
-              onClick={testAllPings}
-              className="h-[34px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors duration-150 hover:bg-[#1E1A1B]"
+              onClick={handleTestAllPings}
+              disabled={testingAllPings}
+              className="h-[34px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors duration-150 metro-btn-surface disabled:opacity-70"
               style={{ ...GLASS_INSET, border: `1px solid ${COLORS.surfaceBorder}`, color: COLORS.textPrimary }}
             >
               <span className="w-2 h-2 rounded-full" style={{ backgroundColor: COLORS.mint }} />
@@ -2533,7 +3033,7 @@ function ServersScreen() {
                 key={chip.id}
                 type="button"
                 onClick={() => setSelectedFilter(chip.id)}
-                className="h-[28px] px-2.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors duration-150"
+                className="h-[28px] px-2.5 rounded-full text-[11px] font-semibold inline-flex items-center gap-1.5 cursor-pointer transition-colors duration-150 metro-btn-surface"
                 style={{
                   backgroundColor: isActive ? COLORS.taupe : 'rgba(18, 13, 14, 0.7)',
                   color: isActive ? COLORS.textPrimary : COLORS.textMuted,
@@ -2555,6 +3055,27 @@ function ServersScreen() {
             );
           })}
         </div>
+
+        {serverActionError && (
+          <div
+            className="rounded-[12px] px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+            style={{ backgroundColor: 'rgba(84, 24, 29, 0.72)', border: '1px solid rgba(255, 84, 73, 0.45)', color: '#FFD4D0' }}
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" style={{ color: COLORS.coral }} />
+              <span className="truncate" title={serverActionError}>{serverActionError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setServerActionError('')}
+              aria-label="Dismiss error"
+              className="w-5 h-5 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/25 shrink-0"
+              style={{ color: COLORS.textMuted }}
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
       </div>
 
       {filteredNodes.length === 0 ? (
@@ -2569,7 +3090,7 @@ function ServersScreen() {
           <button
             type="button"
             onClick={() => openAddModal('uri')}
-            className="px-4 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer transition-colors duration-150 hover:bg-[#5C4341]"
+            className="px-4 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer transition-colors duration-150 metro-btn-taupe"
             style={{ backgroundColor: COLORS.taupe, color: COLORS.textPrimary }}
           >
             + Add Tunnel Node
@@ -2583,6 +3104,9 @@ function ServersScreen() {
             const isConnectedCard = isActiveNode && connectionStatus === 'connected';
             const isConnectingCard = isActiveNode && connectionStatus === 'connecting';
             const isSyncingQuota = Boolean(syncingQuotaIds?.[node.id]);
+            const isPinging = Boolean(pingingIds[node.id]);
+            const isPingFailed = Boolean(failedPingIds?.[node.id]);
+            const isCopiedCard = copiedNodeId === node.id;
             const hasQuotaSynced = (node.quotaUpdatedAtMs || 0) > 0;
             const remainingGB =
               node.quotaTotalGB > 0 ? Math.max(0, node.quotaTotalGB - (node.quotaUsedGB || 0)) : null;
@@ -2598,9 +3122,12 @@ function ServersScreen() {
                 data-active={isActiveNode ? 'true' : 'false'}
                 onClick={() => connectToNode(node.id)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter' || e.key === ' ') connectToNode(node.id);
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    if (e.key === ' ') e.preventDefault();
+                    connectToNode(node.id);
+                  }
                 }}
-                className="rounded-[20px] p-3.5 cursor-pointer flex flex-col justify-between gap-2.5 relative transition-colors duration-150 hover:border-[#FF7369]"
+                className="rounded-[20px] p-3.5 cursor-pointer flex flex-col justify-between gap-2.5 relative metro-card-hover"
                 style={{
                   ...(isConnectedCard ? GLASS_CONNECTED : isActiveNode ? GLASS_ACTIVE : GLASS_CARD),
                   zIndex: isMenuOpen ? 50 : 1,
@@ -2614,6 +3141,15 @@ function ServersScreen() {
                         <h3 className="font-jakarta font-bold text-[13.5px] truncate min-w-0 flex-1" style={{ color: COLORS.textPrimary }}>
                           {node.name}
                         </h3>
+                        {isCopiedCard && (
+                          <span
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-bold tracking-wider uppercase shrink-0"
+                            style={{ backgroundColor: 'rgba(18, 66, 48, 0.96)', border: '1px solid rgba(109, 213, 176, 0.75)', color: COLORS.mint }}
+                          >
+                            <Check className="w-2.5 h-2.5" strokeWidth={3} />
+                            Copied!
+                          </span>
+                        )}
                         {isConnectedCard && (
                           <span
                             className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[9.5px] font-bold tracking-wider uppercase shrink-0"
@@ -2739,15 +3275,20 @@ function ServersScreen() {
                             type="button"
                             onClick={async () => {
                               setOpenMenuId(null);
+                              setServerActionError('');
                               if (!node.uri) {
-                                pushToast(`No shareable URI available for ${node.name}`, 'amber');
+                                setServerActionError(`No shareable URI available for ${node.name}.`);
                                 return;
                               }
                               const copied = await copyClipboard(node.uri);
-                              pushToast(
-                                copied ? `Copied URI for ${node.name}` : 'Clipboard write failed',
-                                copied ? 'success' : 'amber'
-                              );
+                              if (copied) {
+                                setCopiedNodeId(node.id);
+                                if (copyTimerRef.current) clearTimeout(copyTimerRef.current);
+                                copyTimerRef.current = setTimeout(() => setCopiedNodeId(null), 1800);
+                                pushToast(`Copied URI for ${node.name}`, 'success');
+                              } else {
+                                setServerActionError('Could not write URI to clipboard.');
+                              }
                             }}
                             className="w-full px-2.5 py-1.5 rounded-[9px] text-[11.5px] font-medium flex items-center gap-2 cursor-pointer hover:bg-[#312829]"
                             style={{ color: COLORS.textPrimary }}
@@ -2760,7 +3301,7 @@ function ServersScreen() {
                             type="button"
                             onClick={() => {
                               setOpenMenuId(null);
-                              deleteNode(node.id);
+                              handleDeleteNode(node.id);
                             }}
                             className="w-full px-2.5 py-1.5 rounded-[9px] text-[11.5px] font-medium flex items-center gap-2 cursor-pointer hover:bg-[#3F1B1D]"
                             style={{ color: COLORS.coral }}
@@ -2777,18 +3318,25 @@ function ServersScreen() {
                 <div className="flex flex-wrap items-center gap-1.5">
                   <button
                     type="button"
+                    disabled={testingAllPings || isPinging}
                     onClick={(e) => handleSinglePing(e, node.id)}
                     title="Click to test real node latency"
-                    className="px-2 py-0.5 rounded-[7px] font-mono tabular-nums text-[11px] font-semibold cursor-pointer transition-colors duration-150 hover:opacity-90"
+                    className="px-2 py-0.5 rounded-[7px] font-mono tabular-nums text-[11px] font-semibold cursor-pointer transition-colors duration-150 hover:opacity-90 disabled:opacity-70"
                     style={{
-                      backgroundColor: COLORS.amberBg,
-                      color: node.online || node.ping != null ? COLORS.amber : COLORS.textMuted,
+                      backgroundColor: isPingFailed ? 'rgba(84, 24, 29, 0.72)' : COLORS.amberBg,
+                      color: isPingFailed
+                        ? COLORS.coral
+                        : node.online || node.ping != null
+                        ? COLORS.amber
+                        : COLORS.textMuted,
                     }}
                   >
-                    {testingAllPings
-                      ? '...ms'
+                    {testingAllPings || isPinging
+                      ? '...'
                       : node.ping != null
                       ? `${node.ping}ms`
+                      : isPingFailed
+                      ? 'Timeout'
                       : node.online
                       ? 'Online'
                       : 'Ping'}
@@ -2848,6 +3396,7 @@ function ServersScreen() {
                     usedGB={node.quotaUsedGB || 0}
                     totalGB={node.quotaTotalGB || 0}
                     isConnectedCard={isActiveNode || isConnectedCard}
+                    hasQuotaSynced={hasQuotaSynced}
                   />
                 </div>
               </div>
@@ -2867,20 +3416,23 @@ function SpeedScreen() {
     nodes,
     activeNode,
     speedHistory,
-    setSpeedHistory,
     clearSpeedHistory,
     speedTestActive,
-    setSpeedTestActive,
-    speedTestProgress,
+    speedTestPhase,
+    speedTestError,
+    setSpeedTestError,
+    speedTestGauge,
+    speedTestMetrics,
+    startSpeedTest,
     downHistory,
     upHistory,
     totalSessionBytes,
     connectionStatus,
-    pushToast,
   } = useMetro();
 
   const [selectedTestNodeId, setSelectedTestNodeId] = useState(activeNode?.id || '');
   const [serverDropdownOpen, setServerDropdownOpen] = useState(false);
+  const dropdownRef = useRef(null);
 
   useEffect(() => {
     if (!nodes.some((n) => n.id === selectedTestNodeId)) {
@@ -2888,27 +3440,51 @@ function SpeedScreen() {
     }
   }, [nodes, activeNode, selectedTestNodeId]);
 
+  useEffect(() => {
+    if (speedTestActive && serverDropdownOpen) {
+      setServerDropdownOpen(false);
+    }
+  }, [speedTestActive, serverDropdownOpen]);
+
+  useEffect(() => {
+    if (!serverDropdownOpen) return undefined;
+    const onPointerDown = (e) => {
+      if (dropdownRef.current && !dropdownRef.current.contains(e.target)) {
+        setServerDropdownOpen(false);
+      }
+    };
+    const onKeyDown = (e) => {
+      if (e.key === 'Escape') {
+        setServerDropdownOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', onPointerDown);
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', onPointerDown);
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [serverDropdownOpen]);
+
   const testNode = useMemo(
     () => nodes.find((n) => n.id === selectedTestNodeId) || activeNode,
     [nodes, selectedTestNodeId, activeNode]
   );
 
-  const [phase, setPhase] = useState('ready');
-  const [gaugeSpeed, setGaugeSpeed] = useState(0);
-  const [gaugeFraction, setGaugeFraction] = useState(0.06);
-  const [metrics, setMetrics] = useState({
-    ping: testNode?.ping ?? 0,
-    jitter: 0,
-    download: 0,
-    upload: 0,
-  });
+  const phase = speedTestPhase;
+  const gaugeSpeed = speedTestGauge.speed;
+  const gaugeFraction = speedTestGauge.fraction;
+  const displayedPing =
+    phase === 'ready' && !speedTestActive && speedTestMetrics.ping === 0
+      ? testNode?.ping ?? 0
+      : speedTestMetrics.ping;
 
   const smoothGaugeSpeed = useSmoothedNumber(gaugeSpeed, 280);
   const smoothGaugeFraction = useSmoothedNumber(gaugeFraction, 300);
   const [wavePhase, setWavePhase] = useState(0);
 
   useEffect(() => {
-    if (!speedTestActive) return;
+    if (!speedTestActive) return undefined;
     let raf = 0;
     let last = performance.now();
     const tick = (now) => {
@@ -2921,58 +3497,25 @@ function SpeedScreen() {
     return () => cancelAnimationFrame(raf);
   }, [speedTestActive]);
 
-  const [bars, setBars] = useState(() => Array(22).fill(12));
-
-  const speedToGaugeFraction = useCallback((mbps) => {
-    const v = Math.max(0, Number(mbps) || 0);
-    if (v <= 0.01) return 0.06;
-    // Smooth Ookla-style nonlinear curve spanning 0 -> 1000+ Mbps
-    const stops = [
-      [0, 0.06],
-      [10, 0.22],
-      [50, 0.44],
-      [100, 0.58],
-      [250, 0.76],
-      [500, 0.90],
-      [1000, 0.98],
-    ];
-    for (let i = 1; i < stops.length; i++) {
-      const [x0, y0] = stops[i - 1];
-      const [x1, y1] = stops[i];
-      if (v <= x1) {
-        return y0 + ((v - x0) / (x1 - x0)) * (y1 - y0);
-      }
-    }
-    return 0.98;
-  }, []);
-
-  useEffect(() => {
-    if (!speedTestProgress) return;
-    setPhase(speedTestProgress.phase);
-    if (speedTestProgress.mbps != null) {
-      setGaugeSpeed(speedTestProgress.mbps);
-      setGaugeFraction(speedToGaugeFraction(speedTestProgress.mbps));
-    }
-    setMetrics((prev) => ({
-      ping: speedTestProgress.pingMs ?? prev.ping,
-      jitter: speedTestProgress.jitterMs ?? prev.jitter,
-      download: speedTestProgress.downloadMbps ?? prev.download,
-      upload: speedTestProgress.uploadMbps ?? prev.upload,
-    }));
-  }, [speedTestProgress, speedToGaugeFraction]);
+  const [bars, setBars] = useState(() => Array(22).fill(10));
 
   const latestDownMbps = downHistory[downHistory.length - 1] || 0;
   const latestUpMbps = upHistory[upHistory.length - 1] || 0;
+  const telemetryLive = connectionStatus === 'connected' || speedTestActive;
   const liveThroughputRef = useRef({ mbps: 0, active: false });
   useEffect(() => {
     liveThroughputRef.current = {
       mbps: speedTestActive ? gaugeSpeed : latestDownMbps + latestUpMbps,
-      active: connectionStatus === 'connected' || speedTestActive,
+      active: telemetryLive,
     };
-  }, [latestDownMbps, latestUpMbps, speedTestActive, gaugeSpeed, connectionStatus]);
+  }, [latestDownMbps, latestUpMbps, speedTestActive, gaugeSpeed, telemetryLive]);
 
-  // Rolling 22-bar live telemetry ring fed every 350ms from real Xray throughput
+  // Rolling 22-bar live telemetry ring — paused when disconnected and idle to avoid idle CPU burn
   useEffect(() => {
+    if (!telemetryLive) {
+      setBars(Array(22).fill(10));
+      return undefined;
+    }
     const tick = () => {
       const { mbps, active } = liveThroughputRef.current;
       let nextHeight = 10;
@@ -2990,45 +3533,11 @@ function SpeedScreen() {
     tick();
     const id = setInterval(tick, 350);
     return () => clearInterval(id);
-  }, []);
+  }, [telemetryLive]);
 
   const downReadout = formatThroughput(latestDownMbps);
   const upReadout = formatThroughput(latestUpMbps);
   const totalBytesGB = ((totalSessionBytes?.down || 0) + (totalSessionBytes?.up || 0)) / 1073741824;
-
-  const startSpeedTest = async () => {
-    if (speedTestActive || !testNode) return;
-    if (!IN_TAURI) {
-      pushToast('Speed test requires Windows Tauri backend', 'amber');
-      return;
-    }
-
-    setSpeedTestActive(true);
-    setPhase('ping');
-    setGaugeSpeed(0);
-    setGaugeFraction(0.06);
-    setMetrics({ ping: testNode.ping ?? 0, jitter: 0, download: 0, upload: 0 });
-
-    try {
-      const entry = await invokeCmd('run_speed_test', { serverId: testNode.id });
-      setPhase('complete');
-      setGaugeSpeed(entry.download);
-      setGaugeFraction(speedToGaugeFraction(entry.download));
-      setMetrics({
-        ping: entry.ping,
-        jitter: entry.jitter,
-        download: entry.download,
-        upload: entry.upload,
-      });
-      setSpeedHistory((prev) => [entry, ...prev].slice(0, 10));
-      pushToast(`Speed test complete: ↓ ${entry.download} / ↑ ${entry.upload} Mbps`, 'success');
-    } catch (err) {
-      setPhase('ready');
-      pushToast(`Speed test failed: ${String(err)}`, 'amber');
-    } finally {
-      setSpeedTestActive(false);
-    }
-  };
 
   const statusPillLabel =
     phase === 'ping'
@@ -3094,11 +3603,12 @@ function SpeedScreen() {
           </div>
         </div>
 
-        <div className="relative shrink-0">
+        <div ref={dropdownRef} className="relative shrink-0">
           <button
             type="button"
+            disabled={speedTestActive}
             onClick={() => setServerDropdownOpen((o) => !o)}
-            className="h-[30px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1 cursor-pointer transition-colors duration-150 hover:bg-[#5C4341]"
+            className="h-[30px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1 cursor-pointer transition-colors duration-150 metro-btn-taupe disabled:opacity-50 disabled:cursor-not-allowed"
             style={{ backgroundColor: COLORS.taupe, color: COLORS.textPrimary, border: '1px solid rgba(255,200,196,0.2)' }}
           >
             <span>Change</span>
@@ -3106,7 +3616,7 @@ function SpeedScreen() {
           </button>
 
           <AnimatePresence>
-            {serverDropdownOpen && (
+            {serverDropdownOpen && !speedTestActive && (
               <motion.div
                 initial={{ opacity: 0, y: -4, scale: 0.96 }}
                 animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -3211,14 +3721,35 @@ function SpeedScreen() {
 
         <button
           type="button"
-          onClick={startSpeedTest}
+          onClick={() => startSpeedTest(testNode)}
           disabled={speedTestActive || !testNode}
-          className="-mt-1 h-[34px] px-5 rounded-full font-jakarta font-semibold text-[12.5px] flex items-center gap-2 cursor-pointer transition-colors duration-150 hover:bg-[#5C4341] disabled:opacity-60"
+          className="-mt-1 h-[34px] px-5 rounded-full font-jakarta font-semibold text-[12.5px] flex items-center gap-2 cursor-pointer transition-colors duration-150 metro-btn-taupe disabled:opacity-60"
           style={{ backgroundColor: COLORS.taupe, color: COLORS.textPrimary, border: '1px solid rgba(255,200,196,0.22)' }}
         >
           <RefreshCw className={`w-3.5 h-3.5 ${speedTestActive ? 'animate-spin' : ''}`} />
           <span>{speedTestActive ? 'Running Test...' : 'Run Speed Test'}</span>
         </button>
+
+        {speedTestError && (
+          <div
+            className="mt-2.5 w-full rounded-[12px] px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]"
+            style={{ backgroundColor: 'rgba(84, 24, 29, 0.72)', border: '1px solid rgba(255, 84, 73, 0.45)', color: '#FFD4D0' }}
+          >
+            <div className="flex items-center gap-1.5 min-w-0">
+              <AlertCircle className="w-3.5 h-3.5 shrink-0" style={{ color: COLORS.coral }} />
+              <span className="truncate" title={speedTestError}>{speedTestError}</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => setSpeedTestError('')}
+              aria-label="Dismiss speed test error"
+              className="w-5 h-5 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/25 shrink-0"
+              style={{ color: COLORS.textMuted }}
+            >
+              <X className="w-3 h-3" />
+            </button>
+          </div>
+        )}
       </div>
 
       {/* 4 Compact Stat Cards */}
@@ -3227,9 +3758,9 @@ function SpeedScreen() {
           <span className="text-[9px] font-bold uppercase tracking-wider block" style={{ color: COLORS.textMuted }}>
             Ping
           </span>
-          <div className="mt-1 font-mono tabular-nums text-[15px] font-bold leading-none" style={{ color: COLORS.textPrimary }}>
-            {metrics.ping}
-            <span className="text-[10px] font-medium ml-0.5" style={{ color: COLORS.amber }}>
+          <div className="mt-1 font-mono tabular-nums text-[14px] font-bold leading-none" style={{ color: COLORS.textPrimary }}>
+            {displayedPing}
+            <span className="text-[9.5px] font-medium ml-0.5" style={{ color: COLORS.amber }}>
               ms
             </span>
           </div>
@@ -3239,9 +3770,9 @@ function SpeedScreen() {
           <span className="text-[9px] font-bold uppercase tracking-wider block" style={{ color: COLORS.textMuted }}>
             Jitter
           </span>
-          <div className="mt-1 font-mono tabular-nums text-[15px] font-bold leading-none" style={{ color: COLORS.textPrimary }}>
-            {metrics.jitter.toFixed(1)}
-            <span className="text-[10px] font-medium ml-0.5" style={{ color: COLORS.textMuted }}>
+          <div className="mt-1 font-mono tabular-nums text-[14px] font-bold leading-none" style={{ color: COLORS.textPrimary }}>
+            {speedTestMetrics.jitter.toFixed(1)}
+            <span className="text-[9.5px] font-medium ml-0.5" style={{ color: COLORS.textMuted }}>
               ms
             </span>
           </div>
@@ -3251,8 +3782,11 @@ function SpeedScreen() {
           <span className="text-[9px] font-bold uppercase tracking-wider block" style={{ color: COLORS.coral }}>
             Down
           </span>
-          <div className="mt-1 font-mono tabular-nums text-[15px] font-bold leading-none" style={{ color: COLORS.textPrimary }}>
-            {metrics.download.toFixed(1)}
+          <div className="mt-1 font-mono tabular-nums text-[14px] font-bold leading-none" style={{ color: COLORS.textPrimary }}>
+            {speedTestMetrics.download.toFixed(1)}
+            <span className="text-[9px] font-medium ml-0.5" style={{ color: COLORS.coral }}>
+              Mbps
+            </span>
           </div>
         </div>
 
@@ -3260,8 +3794,11 @@ function SpeedScreen() {
           <span className="text-[9px] font-bold uppercase tracking-wider block" style={{ color: COLORS.amber }}>
             Up
           </span>
-          <div className="mt-1 font-mono tabular-nums text-[15px] font-bold leading-none" style={{ color: COLORS.textPrimary }}>
-            {metrics.upload.toFixed(1)}
+          <div className="mt-1 font-mono tabular-nums text-[14px] font-bold leading-none" style={{ color: COLORS.textPrimary }}>
+            {speedTestMetrics.upload.toFixed(1)}
+            <span className="text-[9px] font-medium ml-0.5" style={{ color: COLORS.amber }}>
+              Mbps
+            </span>
           </div>
         </div>
       </div>
@@ -3291,12 +3828,12 @@ function SpeedScreen() {
             style={{
               backgroundColor: COLORS.obsidian,
               border: `1px solid ${COLORS.surfaceBorder}`,
-              color: connectionStatus === 'connected' || speedTestActive ? COLORS.mint : COLORS.textMuted,
+              color: telemetryLive ? COLORS.mint : COLORS.textMuted,
             }}
           >
             <span
               className="w-1.5 h-1.5 rounded-full"
-              style={{ backgroundColor: connectionStatus === 'connected' || speedTestActive ? COLORS.mint : '#7B6D6E' }}
+              style={{ backgroundColor: telemetryLive ? COLORS.mint : '#7B6D6E' }}
             />
             {speedTestActive ? 'Benchmark' : connectionStatus === 'connected' ? 'Live' : 'Idle'}
           </span>
@@ -3315,7 +3852,7 @@ function SpeedScreen() {
                 style={{
                   height: `${pct}%`,
                   backgroundColor: isCoral ? COLORS.coral : COLORS.amber,
-                  opacity: connectionStatus === 'connected' || speedTestActive ? 0.92 : 0.35,
+                  opacity: telemetryLive ? 0.92 : 0.35,
                 }}
               />
             );
@@ -3396,9 +3933,21 @@ function SpeedScreen() {
 // SCREEN 4: SETTINGS
 // ============================================================================
 const TUNNEL_PROFILES = [
-  { id: 'Strict VCN', subtitle: 'Recommended', detail: 'uTLS + Strict VCN framing' },
-  { id: 'TLS Frag', subtitle: 'DPI Bypass', detail: 'Chunked ClientHello packets' },
-  { id: 'Standard', subtitle: 'Direct TLS', detail: 'Native Xray TLS 1.3 stream' },
+  {
+    id: 'Strict VCN',
+    subtitle: 'Recommended',
+    detail: 'uTLS + strict SNI & peer certificate hostname verification (no packet fragmentation).',
+  },
+  {
+    id: 'TLS Frag',
+    subtitle: 'DPI Bypass',
+    detail: 'Splits TLS ClientHello packets via Xray fragment dialer to bypass ISP DPI.',
+  },
+  {
+    id: 'Standard',
+    subtitle: 'Direct TLS',
+    detail: 'Direct native Xray TLS 1.3 / REALITY stream without fragmentation.',
+  },
 ];
 
 function SectionHeader({ title, badge }) {
@@ -3422,6 +3971,17 @@ const SETTINGS_TABS = [
   { id: 'tun', label: 'TUN & DNS' },
   { id: 'about', label: 'About & Guide' },
 ];
+
+function isValidHttpsUrl(raw) {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed.toLowerCase().startsWith('https://')) return false;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === 'https:' && Boolean(parsed.hostname);
+  } catch {
+    return false;
+  }
+}
 
 function SettingsScreen() {
   const {
@@ -3460,6 +4020,8 @@ function SettingsScreen() {
     setStartWithWindows,
     checkForUpdates,
     checkingUpdate,
+    updateCheckError,
+    setUpdateCheckError,
     updateInfo,
     setUpdateModalOpen,
     downloadingUpdate,
@@ -3475,8 +4037,78 @@ function SettingsScreen() {
   } = useMetro();
 
   const [refreshingIp, setRefreshingIp] = useState(false);
+  const [copiedLanProxy, setCopiedLanProxy] = useState(false);
+  const [confirmReset, setConfirmReset] = useState(false);
+  const [dohDraft, setDohDraft] = useState(customDohUrl || '');
+  const [dohError, setDohError] = useState('');
+
+  const copyLanTimerRef = useRef(null);
+  const resetConfirmTimerRef = useRef(null);
+  const dohDebounceRef = useRef(null);
+
   const bypassedCount = windowsApps.filter((a) => a.bypassed).length;
   const activeTab = SETTINGS_TABS.some((t) => t.id === settingsTab) ? settingsTab : 'general';
+  const activeProfileMeta = TUNNEL_PROFILES.find((p) => p.id === tunnelProfile) || TUNNEL_PROFILES[0];
+
+  useEffect(() => {
+    setDohDraft(customDohUrl || '');
+    setDohError('');
+  }, [customDohUrl]);
+
+  useEffect(() => {
+    return () => {
+      if (copyLanTimerRef.current) clearTimeout(copyLanTimerRef.current);
+      if (resetConfirmTimerRef.current) clearTimeout(resetConfirmTimerRef.current);
+      if (dohDebounceRef.current) clearTimeout(dohDebounceRef.current);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeTab !== 'general' && confirmReset) {
+      setConfirmReset(false);
+      if (resetConfirmTimerRef.current) clearTimeout(resetConfirmTimerRef.current);
+    }
+  }, [activeTab, confirmReset]);
+
+  const commitCustomDoh = useCallback(
+    (rawVal, { showError = true } = {}) => {
+      if (dohDebounceRef.current) {
+        clearTimeout(dohDebounceRef.current);
+        dohDebounceRef.current = null;
+      }
+      const trimmed = String(rawVal || '').trim();
+      if (!isValidHttpsUrl(trimmed)) {
+        if (showError) {
+          setDohError('Enter a valid https:// DNS-over-HTTPS endpoint URL.');
+        }
+        return;
+      }
+      setDohError('');
+      if (trimmed !== customDohUrl) {
+        setCustomDohUrl(trimmed);
+      }
+    },
+    [customDohUrl, setCustomDohUrl]
+  );
+
+  const handleDohInputChange = (e) => {
+    const val = e.target.value;
+    setDohDraft(val);
+    if (dohDebounceRef.current) clearTimeout(dohDebounceRef.current);
+    const trimmed = val.trim();
+    if (!trimmed) {
+      setDohError('Enter a valid https:// DNS-over-HTTPS endpoint URL.');
+      return;
+    }
+    if (!isValidHttpsUrl(trimmed)) {
+      setDohError('DoH URL must start with https://');
+      return;
+    }
+    setDohError('');
+    dohDebounceRef.current = setTimeout(() => {
+      commitCustomDoh(trimmed, { showError: false });
+    }, 500);
+  };
 
   const handleRefreshIp = async () => {
     if (refreshingIp) return;
@@ -3495,8 +4127,25 @@ function SettingsScreen() {
 
   const handleCopyProxy = async (port) => {
     const proxy = `${localLanIp}:${port}`;
-    await copyClipboard(proxy);
-    pushToast(`Copied LAN proxy ${proxy}`, 'success');
+    const ok = await copyClipboard(proxy);
+    if (ok) {
+      setCopiedLanProxy(true);
+      pushToast(`Copied LAN proxy ${proxy}`, 'success');
+      if (copyLanTimerRef.current) clearTimeout(copyLanTimerRef.current);
+      copyLanTimerRef.current = setTimeout(() => setCopiedLanProxy(false), 1800);
+    }
+  };
+
+  const handleResetClick = async () => {
+    if (!confirmReset) {
+      setConfirmReset(true);
+      if (resetConfirmTimerRef.current) clearTimeout(resetConfirmTimerRef.current);
+      resetConfirmTimerRef.current = setTimeout(() => setConfirmReset(false), 4000);
+      return;
+    }
+    if (resetConfirmTimerRef.current) clearTimeout(resetConfirmTimerRef.current);
+    setConfirmReset(false);
+    await resetSettingsToDefault();
   };
 
   return (
@@ -3549,7 +4198,7 @@ function SettingsScreen() {
           <button
             type="button"
             onClick={applySettingsAndReconnect}
-            className="h-[28px] px-3 rounded-full text-[11px] font-semibold cursor-pointer shrink-0"
+            className="h-[28px] px-3 rounded-full text-[11px] font-semibold cursor-pointer shrink-0 metro-btn-crimson"
             style={{ backgroundColor: COLORS.crimson, color: COLORS.textPrimary, border: '1px solid #BC1F27' }}
           >
             Reconnect
@@ -3567,7 +4216,7 @@ function SettingsScreen() {
                 Tunneling Profile
               </span>
               <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full" style={{ backgroundColor: COLORS.amberBg, color: COLORS.amber }}>
-                DPI Bypass
+                {tunnelProfile === 'TLS Frag' ? 'TLS Fragment' : tunnelProfile === 'Strict VCN' ? 'Strict VCN' : 'Direct TLS'}
               </span>
             </div>
             <div className="grid grid-cols-3 gap-2">
@@ -3577,8 +4226,9 @@ function SettingsScreen() {
                   <button
                     key={prof.id}
                     type="button"
+                    title={prof.detail}
                     onClick={() => setTunnelProfile(prof.id)}
-                    className="rounded-[14px] p-2.5 text-left cursor-pointer transition-colors duration-150"
+                    className="rounded-[14px] p-2.5 text-left cursor-pointer metro-card-hover"
                     style={active ? GLASS_ACTIVE : GLASS_INSET}
                   >
                     <div className="font-jakarta font-bold text-[12px] truncate" style={{ color: COLORS.textPrimary }}>
@@ -3591,6 +4241,9 @@ function SettingsScreen() {
                 );
               })}
             </div>
+            <p className="text-[10.5px] leading-snug px-0.5" style={{ color: COLORS.textMuted }}>
+              {activeProfileMeta.detail}
+            </p>
           </div>
 
           {/* Startup & Tray Behavior */}
@@ -3732,10 +4385,11 @@ function SettingsScreen() {
                   <button
                     type="button"
                     onClick={() => handleCopyProxy(10808)}
-                    className="px-2.5 py-1 rounded-full text-[10.5px] font-semibold cursor-pointer"
+                    className="px-2.5 py-1 rounded-full text-[10.5px] font-semibold cursor-pointer inline-flex items-center gap-1 metro-btn-taupe"
                     style={{ backgroundColor: COLORS.taupe, color: COLORS.textPrimary }}
                   >
-                    Copy
+                    {copiedLanProxy && <Check className="w-3 h-3" style={{ color: COLORS.mint }} />}
+                    <span>{copiedLanProxy ? 'Copied!' : 'Copy'}</span>
                   </button>
                 </div>
               </div>
@@ -3747,7 +4401,7 @@ function SettingsScreen() {
             <button
               type="button"
               onClick={() => setLogsDrawerOpen(true)}
-              className="flex-1 h-[34px] px-3 rounded-full text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 hover:bg-[#5C4341]"
+              className="flex-1 h-[34px] px-3 rounded-full text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 metro-btn-taupe"
               style={{ backgroundColor: COLORS.taupe, border: '1px solid #634947', color: COLORS.textPrimary }}
             >
               <Terminal className="w-3.5 h-3.5" style={{ color: COLORS.amber }} />
@@ -3756,12 +4410,18 @@ function SettingsScreen() {
 
             <button
               type="button"
-              onClick={resetSettingsToDefault}
-              className="h-[34px] px-3.5 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors duration-150 hover:bg-[#241E1F]"
-              style={{ backgroundColor: COLORS.surface, border: `1px solid ${COLORS.surfaceBorder}`, color: COLORS.coral }}
+              onClick={handleResetClick}
+              className={`h-[34px] px-3.5 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer transition-colors duration-150 ${
+                confirmReset ? 'metro-btn-crimson' : 'metro-btn-danger'
+              }`}
+              style={
+                confirmReset
+                  ? { backgroundColor: COLORS.crimson, border: '1px solid #FF7369', color: COLORS.textPrimary }
+                  : { backgroundColor: COLORS.surface, border: `1px solid ${COLORS.surfaceBorder}`, color: COLORS.coral }
+              }
             >
               <RotateCcw className="w-3.5 h-3.5" />
-              <span>Reset</span>
+              <span>{confirmReset ? 'Confirm Reset?' : 'Reset'}</span>
             </button>
           </div>
         </div>
@@ -3783,7 +4443,7 @@ function SettingsScreen() {
               <button
                 type="button"
                 onClick={() => setSystemMode('TUN')}
-                className="rounded-[14px] p-3 text-left cursor-pointer transition-colors duration-150"
+                className="rounded-[14px] p-3 text-left cursor-pointer metro-card-hover"
                 style={systemMode === 'TUN' ? GLASS_ACTIVE : GLASS_INSET}
               >
                 <div className="flex items-center justify-between mb-1">
@@ -3802,7 +4462,7 @@ function SettingsScreen() {
               <button
                 type="button"
                 onClick={() => setSystemMode('PROXY')}
-                className="rounded-[14px] p-3 text-left cursor-pointer transition-colors duration-150"
+                className="rounded-[14px] p-3 text-left cursor-pointer metro-card-hover"
                 style={systemMode === 'PROXY' ? GLASS_ACTIVE : GLASS_INSET}
               >
                 <div className="flex items-center justify-between mb-1">
@@ -3824,31 +4484,49 @@ function SettingsScreen() {
           <div className="rounded-[20px] p-3.5 flex flex-col gap-3" style={GLASS_CARD}>
             <div className="flex items-center justify-between gap-2">
               <div className="min-w-0">
-                <div className="text-[12.5px] font-semibold" style={{ color: COLORS.textPrimary }}>
-                  Split Tunneling (Bypass Apps)
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-[12.5px] font-semibold" style={{ color: COLORS.textPrimary }}>
+                    Split Tunneling (Bypass Apps)
+                  </span>
+                  <span
+                    className="px-1.5 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider"
+                    style={{ backgroundColor: COLORS.amberBg, color: COLORS.amber }}
+                  >
+                    PREVIEW • WFP PENDING
+                  </span>
                 </div>
-                <p className="text-[11px]" style={{ color: COLORS.textMuted }}>
-                  Let selected games/apps use direct Wi-Fi
+                <p className="text-[11px] mt-0.5" style={{ color: COLORS.textMuted }}>
+                  Prepare per-app .exe bypass list for upcoming WFP driver
                 </p>
               </div>
               <M3ExpressiveSwitch checked={splitTunneling} onChange={setSplitTunneling} ariaLabel="Split Tunneling" />
+            </div>
+
+            <div
+              className="rounded-[12px] px-3 py-2 text-[10.5px] leading-relaxed flex items-start gap-2"
+              style={{ backgroundColor: 'rgba(62, 47, 24, 0.36)', border: '1px solid rgba(230, 194, 128, 0.25)', color: '#DFCFAF' }}
+            >
+              <Info className="w-3.5 h-3.5 shrink-0 mt-0.5" style={{ color: COLORS.amber }} />
+              <span>
+                Per-app <span className="font-mono">.exe</span> bypass rules are saved for a future Windows WFP kernel driver release. Current TUN and System Proxy modes route traffic globally (except LAN &amp; excluded CIDRs).
+              </span>
             </div>
 
             {splitTunneling && (
               <button
                 type="button"
                 onClick={() => setAppsModalOpen(true)}
-                className="w-full h-[36px] px-3.5 rounded-[12px] flex items-center justify-between cursor-pointer transition-colors duration-150 hover:bg-[#2A2223]"
+                className="w-full h-[36px] px-3.5 rounded-[12px] flex items-center justify-between cursor-pointer transition-colors duration-150 metro-btn-surface"
                 style={GLASS_INSET}
               >
                 <div className="flex items-center gap-2">
                   <AppWindow className="w-4 h-4" style={{ color: COLORS.coral }} />
                   <span className="text-[12px] font-semibold" style={{ color: COLORS.textPrimary }}>
-                    Scan PC &amp; Select Apps (.exe)
+                    Scan PC &amp; Manage Saved Apps (.exe)
                   </span>
                 </div>
                 <span className="font-mono text-[11px] px-2 py-0.5 rounded-full" style={{ backgroundColor: COLORS.amberBg, color: COLORS.amber }}>
-                  {bypassedCount} Bypassed
+                  {bypassedCount} Saved
                 </span>
               </button>
             )}
@@ -3891,7 +4569,7 @@ function SettingsScreen() {
                       key={opt}
                       type="button"
                       onClick={() => setDnsResolver(opt)}
-                      className="px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer transition-colors duration-150"
+                      className="px-2.5 py-1 rounded-full text-[11px] font-semibold cursor-pointer transition-colors duration-150 metro-btn-surface"
                       style={{
                         backgroundColor: active ? COLORS.taupe : COLORS.obsidian,
                         color: active ? COLORS.textPrimary : COLORS.textMuted,
@@ -3904,14 +4582,33 @@ function SettingsScreen() {
                 })}
               </div>
               {dnsResolver === 'Custom DoH' && (
-                <input
-                  type="url"
-                  value={customDohUrl}
-                  onChange={(e) => setCustomDohUrl(e.target.value)}
-                  placeholder="https://dns.quad9.net/dns-query"
-                  className="mt-2 w-full h-[34px] rounded-[10px] px-2.5 font-mono text-[11.5px] focus:outline-none"
-                  style={{ ...GLASS_INSET, color: COLORS.textPrimary }}
-                />
+                <div className="mt-2">
+                  <input
+                    type="url"
+                    value={dohDraft}
+                    onChange={handleDohInputChange}
+                    onBlur={() => commitCustomDoh(dohDraft, { showError: true })}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.preventDefault();
+                        commitCustomDoh(dohDraft, { showError: true });
+                      }
+                    }}
+                    placeholder="https://dns.quad9.net/dns-query"
+                    className="w-full h-[34px] rounded-[10px] px-2.5 font-mono text-[11.5px] metro-input-focus"
+                    style={{
+                      ...GLASS_INSET,
+                      border: `1px solid ${dohError ? COLORS.coral : 'rgba(255, 220, 218, 0.08)'}`,
+                      color: COLORS.textPrimary,
+                    }}
+                  />
+                  {dohError && (
+                    <p className="mt-1 text-[10.5px] flex items-center gap-1" style={{ color: COLORS.coral }}>
+                      <AlertCircle className="w-3 h-3 shrink-0" />
+                      <span>{dohError}</span>
+                    </p>
+                  )}
+                </div>
               )}
             </div>
 
@@ -3969,7 +4666,7 @@ function SettingsScreen() {
               <button
                 type="button"
                 onClick={() => setOnboardingOpen(true)}
-                className="h-[36px] px-3 rounded-full text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 hover:bg-[#241E1F]"
+                className="h-[36px] px-3 rounded-full text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 metro-btn-surface"
                 style={{ backgroundColor: COLORS.obsidian, border: `1px solid ${COLORS.surfaceBorder}`, color: COLORS.amber }}
               >
                 <Compass className="w-3.5 h-3.5" />
@@ -3979,13 +4676,34 @@ function SettingsScreen() {
                 type="button"
                 onClick={checkForUpdates}
                 disabled={checkingUpdate || downloadingUpdate}
-                className="h-[36px] px-3 rounded-full text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 hover:bg-[#B50D17]"
+                className="h-[36px] px-3 rounded-full text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 metro-btn-crimson disabled:opacity-60"
                 style={{ backgroundColor: COLORS.crimson, color: COLORS.textPrimary, border: '1px solid #BC1F27' }}
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${checkingUpdate ? 'animate-spin' : ''}`} />
                 <span>{checkingUpdate ? 'Checking...' : 'Check Updates'}</span>
               </button>
             </div>
+
+            {updateCheckError && (
+              <div
+                className="rounded-[12px] px-3 py-2 flex items-center justify-between gap-2 text-[11px]"
+                style={{ backgroundColor: 'rgba(84, 24, 29, 0.72)', border: '1px solid rgba(255, 84, 73, 0.45)', color: '#FFD4D0' }}
+              >
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <AlertCircle className="w-3.5 h-3.5 shrink-0" style={{ color: COLORS.coral }} />
+                  <span className="truncate" title={updateCheckError}>Update check failed: {updateCheckError}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setUpdateCheckError('')}
+                  aria-label="Dismiss update error"
+                  className="w-5 h-5 rounded-full flex items-center justify-center cursor-pointer hover:bg-black/25 shrink-0"
+                  style={{ color: COLORS.textMuted }}
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </div>
+            )}
 
             {updateInfo && (
               <div
@@ -4015,8 +4733,8 @@ function SettingsScreen() {
                   <button
                     type="button"
                     onClick={downloadAndInstallUpdate}
-                    disabled={downloadingUpdate}
-                    className="w-full h-[32px] px-3 rounded-full text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer"
+                    disabled={downloadingUpdate || !updateInfo.downloadUrl}
+                    className="w-full h-[32px] px-3 rounded-full text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer metro-btn-crimson disabled:opacity-60"
                     style={{ backgroundColor: COLORS.crimson, color: COLORS.textPrimary, border: '1px solid #BC1F27' }}
                   >
                     <Download className="w-3.5 h-3.5" />
@@ -4060,7 +4778,7 @@ function SettingsScreen() {
               <button
                 type="button"
                 onClick={() => setLicensesModalOpen(true)}
-                className="mt-0.5 w-full h-[30px] px-3 rounded-full text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors hover:bg-[#2A2223]"
+                className="mt-0.5 w-full h-[30px] px-3 rounded-full text-[11px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors metro-btn-surface"
                 style={{ backgroundColor: '#1E1819', border: `1px solid ${COLORS.surfaceBorder}`, color: COLORS.coral }}
               >
                 <Scale className="w-3 h-3" />
@@ -4072,7 +4790,7 @@ function SettingsScreen() {
               <button
                 type="button"
                 onClick={() => openExternalUrl('https://t.me/MetroVpnPaidProof')}
-                className="rounded-[14px] p-3 flex items-center justify-between cursor-pointer transition-colors duration-150 hover:bg-[#241E1F]"
+                className="rounded-[14px] p-3 flex items-center justify-between cursor-pointer transition-colors duration-150 metro-btn-surface"
                 style={{ backgroundColor: COLORS.obsidian, border: `1px solid ${COLORS.surfaceBorder}` }}
               >
                 <div className="flex items-center gap-2.5 text-left">
@@ -4092,7 +4810,7 @@ function SettingsScreen() {
               <button
                 type="button"
                 onClick={() => openExternalUrl('https://t.me/Metrodens_bot')}
-                className="rounded-[14px] p-3 flex items-center justify-between cursor-pointer transition-colors duration-150 hover:bg-[#241E1F]"
+                className="rounded-[14px] p-3 flex items-center justify-between cursor-pointer transition-colors duration-150 metro-btn-surface"
                 style={{ backgroundColor: COLORS.obsidian, border: `1px solid ${COLORS.surfaceBorder}` }}
               >
                 <div className="flex items-center gap-2.5 text-left">
@@ -4124,15 +4842,31 @@ function AddConfigModal() {
     addModalOpen,
     setAddModalOpen,
     setNodes,
-    setActiveNodeId,
+    selectActiveNodeId,
     setActiveRoute,
     connectionStatus,
   } = useMetro();
 
   const [uriText, setUriText] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
+  const [submitting, setSubmitting] = useState(false);
+
+  useEffect(() => {
+    if (!addModalOpen) {
+      setUriText('');
+      setErrorMsg('');
+      setSubmitting(false);
+    }
+  }, [addModalOpen]);
 
   const parsedUri = useMemo(() => parsePreviewNode(uriText, 'uri'), [uriText]);
+
+  const handleClose = () => {
+    if (submitting) return;
+    setUriText('');
+    setErrorMsg('');
+    setAddModalOpen(false);
+  };
 
   const handleClipboardPaste = async () => {
     setErrorMsg('');
@@ -4146,26 +4880,29 @@ function AddConfigModal() {
   };
 
   const handleConfirm = async () => {
+    if (submitting) return;
     setErrorMsg('');
+    if (!uriText.trim()) {
+      setErrorMsg('Paste a valid vless://, vmess://, or trojan:// link first.');
+      return;
+    }
+    setSubmitting(true);
     try {
-      if (!uriText.trim()) {
-        setErrorMsg('Paste a valid vless://, vmess://, or trojan:// link first.');
-        return;
-      }
       if (!IN_TAURI) {
         if (!parsedUri) {
           setErrorMsg('Paste a valid vless://, vmess://, or trojan:// link first.');
           return;
         }
+        const safeSni = parsedUri.sni === '—' ? '' : parsedUri.sni;
         const localNode = {
           id: `node-${Date.now()}`,
           name: parsedUri.name,
           region: 'SG',
           isp: parsedUri.isp,
-          address: parsedUri.sni,
+          address: safeSni,
           port: 443,
           uuid: '',
-          sni: parsedUri.sni,
+          sni: safeSni,
           protocol: parsedUri.protocol,
           transport: 'tcp',
           tlsMode: 'tls',
@@ -4178,8 +4915,8 @@ function AddConfigModal() {
           uri: uriText.trim(),
         };
         setNodes((prev) => [localNode, ...prev]);
-        if (connectionStatus !== 'connected') {
-          setActiveNodeId(localNode.id);
+        if (connectionStatus === 'disconnected') {
+          selectActiveNodeId(localNode.id);
         }
         setUriText('');
         setAddModalOpen(false);
@@ -4189,14 +4926,16 @@ function AddConfigModal() {
       const imported = await invokeCmd('import_uri', { input: uriText.trim(), mode: 'uri' });
       const all = await invokeCmd('list_servers');
       setNodes(all);
-      if (imported[0] && connectionStatus !== 'connected') {
-        setActiveNodeId(imported[0].id);
+      if (imported[0] && connectionStatus === 'disconnected') {
+        selectActiveNodeId(imported[0].id);
       }
       setUriText('');
       setAddModalOpen(false);
       setActiveRoute('servers');
     } catch (err) {
       setErrorMsg(String(err));
+    } finally {
+      setSubmitting(false);
     }
   };
 
@@ -4209,7 +4948,7 @@ function AddConfigModal() {
           exit={{ opacity: 0 }}
           className="absolute inset-0 z-50 flex items-center justify-center p-3"
           style={{ backgroundColor: 'rgba(12, 10, 11, 0.78)', backdropFilter: 'blur(5px)' }}
-          onClick={() => setAddModalOpen(false)}
+          onClick={handleClose}
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.96, y: 8 }}
@@ -4239,8 +4978,9 @@ function AddConfigModal() {
               </div>
               <button
                 type="button"
-                onClick={() => setAddModalOpen(false)}
-                className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer hover:bg-[#2A2223]"
+                onClick={handleClose}
+                disabled={submitting}
+                className="w-7 h-7 rounded-full flex items-center justify-center cursor-pointer hover:bg-[#2A2223] disabled:opacity-50"
                 style={{ color: COLORS.textMuted }}
               >
                 <X className="w-4 h-4" />
@@ -4251,7 +4991,8 @@ function AddConfigModal() {
               <button
                 type="button"
                 onClick={handleClipboardPaste}
-                className="w-full h-[34px] px-3 rounded-[11px] text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 hover:bg-[#5C4341]"
+                disabled={submitting}
+                className="w-full h-[34px] px-3 rounded-[11px] text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150 metro-btn-taupe disabled:opacity-60"
                 style={{ backgroundColor: COLORS.taupe, color: COLORS.textPrimary, border: '1px solid rgba(255,200,196,0.2)' }}
               >
                 <ClipboardPaste className="w-3.5 h-3.5" />
@@ -4265,8 +5006,8 @@ function AddConfigModal() {
                   setUriText(e.target.value);
                   setErrorMsg('');
                 }}
-                placeholder="vless://uuid@host:443?security=tls&sni=st1.zoom.us#NodeName"
-                className="w-full rounded-[14px] p-3 font-mono text-[11px] leading-relaxed resize-none focus:outline-none focus:border-[#FF7369]"
+                placeholder="vless://uuid@host:443?security=tls&sni=example.com#NodeName"
+                className="w-full rounded-[14px] p-3 font-mono text-[11px] leading-relaxed resize-none metro-input-focus"
                 style={{ ...GLASS_INSET, color: COLORS.textPrimary }}
               />
 
@@ -4300,8 +5041,9 @@ function AddConfigModal() {
             <div className="mt-4 flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setAddModalOpen(false)}
-                className="px-3.5 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer hover:bg-[#2A2223]"
+                onClick={handleClose}
+                disabled={submitting}
+                className="px-3.5 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer hover:bg-[#2A2223] disabled:opacity-50"
                 style={{ color: COLORS.textMuted }}
               >
                 Cancel
@@ -4309,10 +5051,11 @@ function AddConfigModal() {
               <button
                 type="button"
                 onClick={handleConfirm}
-                className="px-5 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer transition-colors duration-150 hover:bg-[#B50D17]"
+                disabled={submitting}
+                className="px-5 py-1.5 rounded-full text-[12px] font-semibold cursor-pointer transition-colors duration-150 metro-btn-crimson disabled:opacity-60"
                 style={{ backgroundColor: COLORS.crimson, color: COLORS.textPrimary, border: '1px solid #BC1F27' }}
               >
-                Add
+                {submitting ? 'Adding...' : 'Add'}
               </button>
             </div>
           </motion.div>
@@ -4330,7 +5073,7 @@ function QrScannerModal() {
     qrModalOpen,
     setQrModalOpen,
     setNodes,
-    setActiveNodeId,
+    selectActiveNodeId,
     setActiveRoute,
     connectionStatus,
   } = useMetro();
@@ -4344,11 +5087,20 @@ function QrScannerModal() {
   const videoRef = useRef(null);
   const canvasRef = useRef(null);
   const streamRef = useRef(null);
+  const lastInvalidRef = useRef({ text: '', ts: 0 });
+  const connectionStatusRef = useRef(connectionStatus);
+
+  useEffect(() => {
+    connectionStatusRef.current = connectionStatus;
+  }, [connectionStatus]);
 
   const stopCamera = useCallback(() => {
     if (streamRef.current) {
       streamRef.current.getTracks().forEach((t) => t.stop());
       streamRef.current = null;
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
     }
     setCameraActive(false);
   }, []);
@@ -4356,39 +5108,56 @@ function QrScannerModal() {
   useEffect(() => {
     if (!qrModalOpen) {
       stopCamera();
+      setCapturing(false);
       setDecodedUri('');
       setErrorMsg('');
+      lastInvalidRef.current = { text: '', ts: 0 };
     }
   }, [qrModalOpen, stopCamera]);
 
+  useEffect(() => {
+    setCapturing(false);
+    lastInvalidRef.current = { text: '', ts: 0 };
+  }, [scanTab]);
+
   const importDecodedQr = useCallback(
     async (rawQrText) => {
+      const cleaned = String(rawQrText || '').trim();
+      if (!cleaned) return false;
       try {
         if (!IN_TAURI) {
-          setDecodedUri(rawQrText);
-          return;
+          const preview = parsePreviewNode(cleaned, 'uri');
+          if (!preview) {
+            setErrorMsg('QR code does not contain a valid vless://, vmess://, or trojan:// link.');
+            return false;
+          }
+          setDecodedUri(cleaned);
+          setErrorMsg('');
+          return true;
         }
-        const imported = await invokeCmd('import_uri', { input: rawQrText.trim(), mode: 'uri' });
+        const imported = await invokeCmd('import_uri', { input: cleaned, mode: 'uri' });
         const all = await invokeCmd('list_servers');
         setNodes(all);
-        if (imported[0] && connectionStatus !== 'connected') {
-          setActiveNodeId(imported[0].id);
+        if (imported[0] && connectionStatusRef.current === 'disconnected') {
+          selectActiveNodeId(imported[0].id);
         }
         stopCamera();
         setQrModalOpen(false);
         setActiveRoute('servers');
+        return true;
       } catch (err) {
         setErrorMsg(String(err));
+        return false;
       }
     },
-    [setNodes, setActiveNodeId, connectionStatus, stopCamera, setQrModalOpen, setActiveRoute]
+    [setNodes, selectActiveNodeId, stopCamera, setQrModalOpen, setActiveRoute]
   );
 
   // Live Camera QR Loop using jsQR
   useEffect(() => {
     if (!qrModalOpen || scanTab !== 'camera') {
       stopCamera();
-      return;
+      return undefined;
     }
 
     let cancelled = false;
@@ -4415,7 +5184,7 @@ function QrScannerModal() {
         }
         setCameraActive(true);
 
-        const scanFrame = () => {
+        const scanFrame = async () => {
           if (cancelled || !videoRef.current || !canvasRef.current) return;
           const v = videoRef.current;
           if (v.readyState >= 2 && v.videoWidth > 0 && v.videoHeight > 0) {
@@ -4428,13 +5197,29 @@ function QrScannerModal() {
               const imgData = ctx.getImageData(0, 0, c.width, c.height);
               const hit = jsQR(imgData.data, c.width, c.height, { inversionAttempts: 'attemptBoth' });
               if (hit && hit.data) {
-                setDecodedUri(hit.data);
-                importDecodedQr(hit.data);
+                const now = Date.now();
+                if (
+                  hit.data === lastInvalidRef.current.text &&
+                  now - lastInvalidRef.current.ts < 2500
+                ) {
+                  timerId = setTimeout(scanFrame, 300);
+                  return;
+                }
+                const ok = await importDecodedQr(hit.data);
+                if (cancelled) return;
+                if (ok) {
+                  setDecodedUri(hit.data);
+                  return;
+                }
+                lastInvalidRef.current = { text: hit.data, ts: Date.now() };
+                timerId = setTimeout(scanFrame, 1200);
                 return;
               }
             }
           }
-          timerId = setTimeout(scanFrame, 140);
+          if (!cancelled) {
+            timerId = setTimeout(scanFrame, 140);
+          }
         };
         timerId = setTimeout(scanFrame, 250);
       } catch (err) {
@@ -4459,20 +5244,33 @@ function QrScannerModal() {
 
     (async () => {
       try {
-        unsubResult = await listenEvent('vpn://snip-result', async (payload) => {
+        const fnResult = await listenEvent('vpn://snip-result', async (payload) => {
           if (!active) return;
           setCapturing(false);
           if (payload?.ok && payload?.text) {
-            setDecodedUri(payload.text);
-            await importDecodedQr(payload.text);
+            const ok = await importDecodedQr(payload.text);
+            if (active && ok) {
+              setDecodedUri(payload.text);
+            }
           } else if (payload?.error) {
             setErrorMsg(String(payload.error));
           }
         });
-        unsubCancel = await listenEvent('vpn://snip-cancelled', () => {
+        if (!active) {
+          if (typeof fnResult === 'function') fnResult();
+          return;
+        }
+        unsubResult = fnResult;
+
+        const fnCancel = await listenEvent('vpn://snip-cancelled', () => {
           if (!active) return;
           setCapturing(false);
         });
+        if (!active) {
+          if (typeof fnCancel === 'function') fnCancel();
+          return;
+        }
+        unsubCancel = fnCancel;
       } catch {
         // ignore listener setup error
       }
@@ -4558,6 +5356,7 @@ function QrScannerModal() {
                 type="button"
                 onClick={() => {
                   setScanTab('screen');
+                  setCapturing(false);
                   setErrorMsg('');
                 }}
                 className="py-1.5 px-2 rounded-[10px] text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150"
@@ -4573,6 +5372,7 @@ function QrScannerModal() {
                 type="button"
                 onClick={() => {
                   setScanTab('camera');
+                  setCapturing(false);
                   setErrorMsg('');
                 }}
                 className="py-1.5 px-2 rounded-[10px] text-[11.5px] font-semibold flex items-center justify-center gap-1.5 cursor-pointer transition-colors duration-150"
@@ -4609,7 +5409,7 @@ function QrScannerModal() {
                   type="button"
                   disabled={capturing}
                   onClick={handleScreenCaptureQr}
-                  className="h-[36px] px-5 rounded-full text-[12px] font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors duration-150 hover:bg-[#B50D17] disabled:opacity-60"
+                  className="h-[36px] px-5 rounded-full text-[12px] font-semibold inline-flex items-center gap-2 cursor-pointer transition-colors duration-150 metro-btn-crimson disabled:opacity-60"
                   style={{ backgroundColor: COLORS.crimson, color: COLORS.textPrimary, border: '1px solid #BC1F27' }}
                 >
                   <ScanLine className="w-3.5 h-3.5" />
@@ -5081,7 +5881,40 @@ function WindowsAppsModal() {
 // ADMIN ELEVATION MODAL (UAC Restart for Windows TUN Mode)
 // ============================================================================
 function AdminElevationModal() {
-  const { adminModalOpen, setAdminModalOpen, pushToast } = useMetro();
+  const {
+    adminModalOpen,
+    setAdminModalOpen,
+    pendingTunNodeId,
+    setPendingTunNodeId,
+    persistSettingsPatch,
+    connectToNode,
+    pushToast,
+  } = useMetro();
+
+  useEffect(() => {
+    if (!adminModalOpen) return;
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        setAdminModalOpen(false);
+        setPendingTunNodeId(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [adminModalOpen, setAdminModalOpen, setPendingTunNodeId]);
+
+  const handleStayInProxy = async () => {
+    const nodeToConnect = pendingTunNodeId;
+    setAdminModalOpen(false);
+    setPendingTunNodeId(null);
+    const switched = await persistSettingsPatch({ systemMode: 'PROXY' }, { reconnect: false });
+    if (switched) {
+      pushToast('Switched to System Proxy Mode (127.0.0.1:10809)', 'neutral');
+      if (nodeToConnect) {
+        await connectToNode(nodeToConnect, 'PROXY');
+      }
+    }
+  };
 
   const handleRestartAsAdmin = async () => {
     try {
@@ -5089,6 +5922,7 @@ function AdminElevationModal() {
     } catch (err) {
       pushToast(String(err), 'amber');
       setAdminModalOpen(false);
+      setPendingTunNodeId(null);
     }
   };
 
@@ -5101,7 +5935,10 @@ function AdminElevationModal() {
           exit={{ opacity: 0 }}
           className="absolute inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: 'rgba(12, 10, 11, 0.78)', backdropFilter: 'blur(5px)' }}
-          onClick={() => setAdminModalOpen(false)}
+          onClick={() => {
+            setAdminModalOpen(false);
+            setPendingTunNodeId(null);
+          }}
         >
           <motion.div
             initial={{ opacity: 0, scale: 0.94, y: 8 }}
@@ -5136,7 +5973,7 @@ function AdminElevationModal() {
             <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                onClick={() => setAdminModalOpen(false)}
+                onClick={handleStayInProxy}
                 className="px-4 py-2 rounded-full text-[12.5px] font-semibold cursor-pointer hover:bg-[#2A2223]"
                 style={{ color: COLORS.textMuted }}
               >
@@ -5177,6 +6014,18 @@ function NodeUtilityModals() {
   const [qrDataUrl, setQrDataUrl] = useState('');
   const [qrError, setQrError] = useState('');
   const [copiedUri, setCopiedUri] = useState(false);
+
+  useEffect(() => {
+    if (!shareNodeModal && !editNodeModal) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') {
+        if (shareNodeModal) setShareNodeModal(null);
+        if (editNodeModal) setEditNodeModal(null);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [shareNodeModal, editNodeModal, setShareNodeModal, setEditNodeModal]);
 
   useEffect(() => {
     if (editNodeModal) {
@@ -5227,19 +6076,43 @@ function NodeUtilityModals() {
     };
   }, [shareNodeModal]);
 
-  const handleSaveQrPng = () => {
+  const handleSaveQrPng = async () => {
     if (!qrDataUrl || !shareNodeModal) return;
     const safeName = (shareNodeModal.name || 'metrovpn-node')
       .replace(/[^a-zA-Z0-9_-]+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, 48) || 'metrovpn-node';
+    const defaultFilename = `${safeName}-qr.png`;
+    if (IN_TAURI) {
+      try {
+        const destPath = await savePngDialog(defaultFilename);
+        if (!destPath) return;
+        await invokeCmd('save_base64_png', { path: destPath, dataUrl: qrDataUrl });
+        pushToast(`Saved QR code PNG for ${shareNodeModal.name}`, 'success');
+      } catch (err) {
+        pushToast(`Failed to save QR PNG: ${err?.message || err}`, 'warning');
+      }
+      return;
+    }
     const a = document.createElement('a');
     a.href = qrDataUrl;
-    a.download = `${safeName}-qr.png`;
+    a.download = defaultFilename;
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
     pushToast(`Saved QR code PNG for ${shareNodeModal.name}`, 'success');
+  };
+
+  const handleSaveEditNode = (e) => {
+    e?.preventDefault?.();
+    if (!editNodeModal) return;
+    updateNodeDetails({
+      id: editNodeModal.id,
+      name: editName.trim() || editNodeModal.name,
+      isp: editIsp.trim() || editNodeModal.isp,
+      sni: editSni.trim(),
+    });
+    setEditNodeModal(null);
   };
 
   return (
@@ -5354,12 +6227,13 @@ function NodeUtilityModals() {
             style={{ backgroundColor: 'rgba(12, 10, 11, 0.75)', backdropFilter: 'blur(5px)' }}
             onClick={() => setEditNodeModal(null)}
           >
-            <motion.div
+            <motion.form
               initial={{ opacity: 0, scale: 0.94 }}
               animate={{ opacity: 1, scale: 1 }}
               exit={{ opacity: 0, scale: 0.94 }}
               transition={SPRING}
               onClick={(e) => e.stopPropagation()}
+              onSubmit={handleSaveEditNode}
               className="w-full max-w-[400px] rounded-[24px] p-5 shadow-2xl"
               style={{ backgroundColor: COLORS.surface, border: '1px solid #3D3132' }}
             >
@@ -5426,23 +6300,14 @@ function NodeUtilityModals() {
                   Cancel
                 </button>
                 <button
-                  type="button"
-                  onClick={() => {
-                    updateNodeDetails({
-                      id: editNodeModal.id,
-                      name: editName.trim() || editNodeModal.name,
-                      isp: editIsp.trim() || editNodeModal.isp,
-                      sni: editSni.trim() || editNodeModal.sni,
-                    });
-                    setEditNodeModal(null);
-                  }}
+                  type="submit"
                   className="px-5 py-2 rounded-full text-[12.5px] font-semibold cursor-pointer"
                   style={{ backgroundColor: COLORS.crimson, color: COLORS.textPrimary }}
                 >
                   Save Changes
                 </button>
               </div>
-            </motion.div>
+            </motion.form>
           </motion.div>
         )}
       </AnimatePresence>
@@ -5681,7 +6546,7 @@ function OnboardingGuideModal() {
 // LIVE XRAY CORE LOGS SLIDE-OVER DRAWER
 // ============================================================================
 function XrayLogsDrawer() {
-  const { logsDrawerOpen, setLogsDrawerOpen, logs, logsStreaming, setLogsStreaming, pushToast } = useMetro();
+  const { logsDrawerOpen, setLogsDrawerOpen, logs, clearLogs, logsStreaming, setLogsStreaming, pushToast } = useMetro();
   const [filter, setFilter] = useState('');
   const listRef = useRef(null);
 
@@ -5690,6 +6555,15 @@ function XrayLogsDrawer() {
     if (!q) return logs;
     return logs.filter((l) => l.msg.toLowerCase().includes(q) || l.tag.toLowerCase().includes(q));
   }, [logs, filter]);
+
+  useEffect(() => {
+    if (!logsDrawerOpen) return undefined;
+    const onKey = (e) => {
+      if (e.key === 'Escape') setLogsDrawerOpen(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [logsDrawerOpen, setLogsDrawerOpen]);
 
   useEffect(() => {
     if (listRef.current && logsStreaming) {
@@ -5713,9 +6587,14 @@ function XrayLogsDrawer() {
   };
 
   const handleExportLog = async () => {
+    if (!logs.length) return;
     const content = logs.map((l) => `[${l.time}] [${l.tag}] ${l.msg}`).join('\n');
-    await copyClipboard(content);
-    pushToast('Copied Xray core log feed to clipboard', 'success');
+    const ok = await copyClipboard(content);
+    if (ok) {
+      pushToast('Copied Xray core log feed to clipboard', 'success');
+    } else {
+      pushToast('Unable to access clipboard', 'warning');
+    }
   };
 
   return (
@@ -5760,7 +6639,7 @@ function XrayLogsDrawer() {
               </button>
             </div>
 
-            <div className="flex items-center gap-2 mb-3">
+            <div className="flex items-center gap-1.5 mb-3">
               <div
                 className="flex-1 h-[36px] rounded-full px-3 flex items-center gap-2"
                 style={{ backgroundColor: COLORS.surface, border: `1px solid ${COLORS.surfaceBorder}` }}
@@ -5779,7 +6658,7 @@ function XrayLogsDrawer() {
               <button
                 type="button"
                 onClick={() => setLogsStreaming((s) => !s)}
-                className="h-[36px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="h-[36px] px-2.5 rounded-full text-[11px] font-semibold flex items-center gap-1 cursor-pointer shrink-0"
                 style={{
                   backgroundColor: logsStreaming ? COLORS.surfaceActive : COLORS.surface,
                   border: `1px solid ${logsStreaming ? COLORS.surfaceActiveBorder : COLORS.surfaceBorder}`,
@@ -5792,12 +6671,25 @@ function XrayLogsDrawer() {
 
               <button
                 type="button"
+                disabled={!logs.length}
                 onClick={handleExportLog}
-                className="h-[36px] px-3 rounded-full text-[11.5px] font-semibold flex items-center gap-1.5 cursor-pointer"
+                className="h-[36px] px-2.5 rounded-full text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40 shrink-0"
                 style={{ backgroundColor: COLORS.taupe, color: COLORS.textPrimary }}
               >
-                <Download className="w-3.5 h-3.5" />
+                <Download className="w-3 h-3" />
                 <span>Copy</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={!logs.length}
+                onClick={clearLogs}
+                title="Clear Logs"
+                className="h-[36px] px-2.5 rounded-full text-[11px] font-semibold flex items-center gap-1 cursor-pointer disabled:opacity-40 shrink-0 hover:bg-[#2F2022]"
+                style={{ backgroundColor: COLORS.surface, border: `1px solid ${COLORS.surfaceBorder}`, color: COLORS.coral }}
+              >
+                <Trash2 className="w-3 h-3" />
+                <span>Clear</span>
               </button>
             </div>
 
@@ -5806,17 +6698,23 @@ function XrayLogsDrawer() {
               className="flex-1 rounded-[18px] p-3.5 overflow-y-auto font-mono text-[11.5px] leading-relaxed flex flex-col gap-2 custom-scrollbar"
               style={{ backgroundColor: '#100D0E', border: `1px solid ${COLORS.surfaceBorder}` }}
             >
-              {filteredLogs.map((entry) => (
-                <div key={entry.id} className="break-words">
-                  <span className="tabular-nums mr-2" style={{ color: '#6E6061' }}>
-                    {entry.time}
-                  </span>
-                  <span className="font-bold mr-2" style={{ color: tagColor(entry.tag) }}>
-                    [{entry.tag}]
-                  </span>
-                  <span style={{ color: '#E3D7D7' }}>{entry.msg}</span>
+              {filteredLogs.length === 0 ? (
+                <div className="flex-1 flex items-center justify-center text-center text-[11.5px]" style={{ color: COLORS.textMuted }}>
+                  {logs.length === 0 ? 'No diagnostic log entries yet.' : 'No logs match your filter.'}
                 </div>
-              ))}
+              ) : (
+                filteredLogs.map((entry) => (
+                  <div key={entry.id} className="break-words">
+                    <span className="tabular-nums mr-2" style={{ color: '#6E6061' }}>
+                      {entry.time}
+                    </span>
+                    <span className="font-bold mr-2" style={{ color: tagColor(entry.tag) }}>
+                      [{entry.tag}]
+                    </span>
+                    <span style={{ color: '#E3D7D7' }}>{entry.msg}</span>
+                  </div>
+                ))
+              )}
             </div>
           </motion.div>
         </motion.div>
@@ -5832,6 +6730,7 @@ function TrayFlyoutCard({ standalone = false }) {
   const {
     setTrayFlyoutOpen,
     connectionStatus,
+    connectionError,
     sessionSeconds,
     toggleConnection,
     nodes,
@@ -5847,6 +6746,7 @@ function TrayFlyoutCard({ standalone = false }) {
 
   const isConnected = connectionStatus === 'connected';
   const isConnecting = connectionStatus === 'connecting';
+  const isError = connectionStatus === 'error' || (!isConnected && !isConnecting && Boolean(connectionError));
 
   const downNow = formatThroughput(downHistory[downHistory.length - 1] || 0);
   const upNow = formatThroughput(upHistory[upHistory.length - 1] || 0);
@@ -5872,14 +6772,18 @@ function TrayFlyoutCard({ standalone = false }) {
           </div>
           <div>
             <img src={metrovpnWordmark} alt="Metrovpn" className="h-[16px] w-auto object-contain" />
-            <div className="flex items-center gap-1.5 text-[10.5px] mt-0.5" style={{ color: COLORS.textMuted }}>
+            <div
+              className="flex items-center gap-1.5 text-[10.5px] mt-0.5"
+              style={{ color: isError ? COLORS.coral : COLORS.textMuted }}
+              title={isError && connectionError ? connectionError : undefined}
+            >
               <span
                 className="w-1.5 h-1.5 rounded-full"
                 style={{
-                  backgroundColor: isConnected ? COLORS.mint : isConnecting ? COLORS.amber : '#7B6D6E',
+                  backgroundColor: isConnected ? COLORS.mint : isConnecting ? COLORS.amber : isError ? COLORS.coral : '#7B6D6E',
                 }}
               />
-              <span>{isConnected ? 'Protected' : isConnecting ? 'Connecting...' : 'Disconnected'}</span>
+              <span>{isConnected ? 'Protected' : isConnecting ? 'Connecting...' : isError ? 'Connection Error' : 'Disconnected'}</span>
             </div>
           </div>
         </div>
@@ -6069,6 +6973,7 @@ function AutoUpdateModal() {
       ? `/ ${((updateDownloadProgress?.totalBytes || 0) / (1024 * 1024)).toFixed(1)} MB`
       : 'MB';
   const hasError = !downloadingUpdate && updateDownloadProgress?.phase === 'error' && updateDownloadProgress?.error;
+  const canDismiss = !downloadingUpdate && !updateInfo.mandatory;
 
   return (
     <AnimatePresence>
@@ -6080,7 +6985,7 @@ function AutoUpdateModal() {
           transition={{ duration: 0.14 }}
           className="fixed inset-0 z-50 flex items-center justify-center p-4"
           style={{ backgroundColor: 'rgba(10, 8, 9, 0.80)', backdropFilter: 'blur(6px)' }}
-          onClick={() => !downloadingUpdate && setUpdateModalOpen(false)}
+          onClick={() => canDismiss && setUpdateModalOpen(false)}
         >
           <motion.div
             initial={{ scale: 0.96, opacity: 0, y: 12 }}
@@ -6104,14 +7009,14 @@ function AutoUpdateModal() {
                     className="px-2 py-0.5 rounded-full text-[9.5px] font-bold uppercase tracking-wider"
                     style={{ backgroundColor: COLORS.amberBg, color: COLORS.amber }}
                   >
-                    Auto Update • v{updateInfo.latestVersion}
+                    {updateInfo.mandatory ? `Required Update • v${updateInfo.latestVersion}` : `Auto Update • v${updateInfo.latestVersion}`}
                   </span>
                   <h3 className="font-jakarta font-bold text-[15px] mt-0.5" style={{ color: COLORS.textPrimary }}>
                     {updateInfo.title || 'New Update Available'}
                   </h3>
                 </div>
               </div>
-              {!downloadingUpdate && (
+              {canDismiss && (
                 <button
                   type="button"
                   onClick={() => setUpdateModalOpen(false)}
@@ -6179,7 +7084,7 @@ function AutoUpdateModal() {
                 <span />
               )}
               <div className="flex items-center gap-2">
-                {!downloadingUpdate && (
+                {canDismiss && (
                   <button
                     type="button"
                     onClick={() => setUpdateModalOpen(false)}
@@ -6609,7 +7514,7 @@ export default function App() {
         {isSnip ? (
           <SnipOverlayView />
         ) : (
-          <MetroProvider>
+          <MetroProvider isTray={isTray}>
             {isTray ? (
               <div className="w-[320px] h-[420px] overflow-hidden bg-transparent">
                 <TrayFlyoutCard standalone={true} />

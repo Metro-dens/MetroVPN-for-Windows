@@ -1,10 +1,12 @@
 use crate::models::{SpeedTestHistoryEntry, SpeedTestProgress};
+use crate::ping::find_two_free_ports;
 use crate::tls_probe::resolve_cert_pin_for_node;
 use crate::vpn_manager::{resolve_resource_dir, resolve_sidecar_path, AppState};
 use crate::xray_config::{build_xray_config_with_overrides, XrayBuildOverrides};
 use bytes::Bytes;
 use chrono::Local;
 use futures_util::StreamExt;
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -13,18 +15,33 @@ use tauri::{AppHandle, Emitter, State};
 use uuid::Uuid;
 
 const DOWNLOAD_STREAMS: usize = 8;
-const UPLOAD_STREAMS: usize = 6;
+const UPLOAD_STREAMS: usize = 5;
 const DOWNLOAD_DURATION_SECS: f64 = 7.0;
 const UPLOAD_DURATION_SECS: f64 = 6.0;
-const WARMUP_SECS: f64 = 1.5;
+const DOWNLOAD_WARMUP_SECS: f64 = 1.5;
+const UPLOAD_WARMUP_SECS: f64 = 1.3;
 const SAMPLE_INTERVAL_MS: u64 = 200;
+const UPLOAD_MIN_CHUNK_BYTES: usize = 256 * 1024;
+const UPLOAD_MAX_CHUNK_BYTES: usize = 1024 * 1024;
 
-struct TempXrayGuard(Option<Child>);
+static SPEEDTEST_RUNNING: AtomicBool = AtomicBool::new(false);
+
+struct SpeedtestRunGuard;
+impl Drop for SpeedtestRunGuard {
+    fn drop(&mut self) {
+        SPEEDTEST_RUNNING.store(false, Ordering::SeqCst);
+    }
+}
+
+struct TempXrayGuard(Option<Child>, Option<PathBuf>);
 impl Drop for TempXrayGuard {
     fn drop(&mut self) {
         if let Some(mut c) = self.0.take() {
             let _ = c.kill();
             let _ = c.wait();
+        }
+        if let Some(path) = self.1.take() {
+            let _ = std::fs::remove_file(path);
         }
     }
 }
@@ -87,6 +104,14 @@ pub async fn run_speed_test(
     state: State<'_, AppState>,
     server_id: String,
 ) -> Result<SpeedTestHistoryEntry, String> {
+    if SPEEDTEST_RUNNING
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("A speed test is already in progress".into());
+    }
+    let _run_guard = SpeedtestRunGuard;
+
     let (is_connected_to_target, target_node, settings, app_data_dir) = {
         let guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
         let target = guard
@@ -107,22 +132,17 @@ pub async fn run_speed_test(
     };
 
     let (_temp_guard, socks_port) = if is_connected_to_target {
-        (TempXrayGuard(None), settings.socks_port.max(1024))
+        (TempXrayGuard(None, None), settings.socks_port.max(1024))
     } else {
-        let test_socks = std::net::TcpListener::bind("127.0.0.1:0")
-            .ok()
-            .and_then(|l| l.local_addr().ok())
-            .map(|a| a.port())
-            .unwrap_or(10818);
-        let test_http = std::net::TcpListener::bind("127.0.0.1:0")
-            .ok()
-            .and_then(|l| l.local_addr().ok())
-            .map(|a| a.port())
-            .unwrap_or(10819);
-        let cert_pin = resolve_cert_pin_for_node(&target_node, &settings, None).await;
+        let (test_socks, test_http) = find_two_free_ports()
+            .ok_or_else(|| "Failed to allocate temporary local ports for speedtest".to_string())?;
+        let mut st_settings = settings.clone();
+        st_settings.routing_mode = "global".to_string();
+
+        let cert_pin = resolve_cert_pin_for_node(&target_node, &st_settings, None).await;
         let cfg = build_xray_config_with_overrides(
             &target_node,
-            &settings,
+            &st_settings,
             test_socks,
             test_http,
             false,
@@ -131,7 +151,8 @@ pub async fn run_speed_test(
                 cert_pin_override: cert_pin.as_deref(),
             },
         );
-        let cfg_path = app_data_dir.join("xray-speedtest.json");
+        let cfg_path = app_data_dir.join(format!("speedtest-{}.json", Uuid::new_v4().simple()));
+        let mut temp_guard = TempXrayGuard(None, Some(cfg_path.clone()));
         let json = serde_json::to_string_pretty(&cfg)
             .map_err(|e| format!("Failed to serialize speedtest config: {e}"))?;
         std::fs::write(&cfg_path, json)
@@ -149,14 +170,17 @@ pub async fn run_speed_test(
             use std::os::windows::process::CommandExt;
             cmd.creation_flags(crate::network_win::CREATE_NO_WINDOW);
         }
-        let mut child = cmd
+        let child = cmd
             .spawn()
             .map_err(|e| format!("Failed to start temporary Xray speedtest core: {e}"))?;
+        temp_guard.0 = Some(child);
 
         let mut ready = false;
         for _ in 0..40 {
-            if let Ok(Some(status)) = child.try_wait() {
-                return Err(format!("Temporary Xray speedtest core exited early ({status})"));
+            if let Some(ref mut c) = temp_guard.0 {
+                if let Ok(Some(status)) = c.try_wait() {
+                    return Err(format!("Temporary Xray speedtest core exited early ({status})"));
+                }
             }
             if tokio::net::TcpStream::connect(("127.0.0.1", test_socks))
                 .await
@@ -168,11 +192,9 @@ pub async fn run_speed_test(
             tokio::time::sleep(Duration::from_millis(60)).await;
         }
         if !ready {
-            let _ = child.kill();
-            let _ = child.wait();
             return Err("Temporary Xray speedtest core timed out opening local SOCKS5 port".into());
         }
-        (TempXrayGuard(Some(child)), test_socks)
+        (temp_guard, test_socks)
     };
 
     // =========================================================================
@@ -254,12 +276,16 @@ pub async fn run_speed_test(
     // =========================================================================
     // PHASE 2: Multi-Connection Sustained Download (8 independent TCP/HTTP1.1 streams, 7.0s)
     // =========================================================================
+    let mut dl_clients = Vec::with_capacity(DOWNLOAD_STREAMS);
+    for _ in 0..DOWNLOAD_STREAMS {
+        dl_clients.push(build_worker_client(socks_port, 20)?);
+    }
+
     let dl_total_bytes = Arc::new(AtomicU64::new(0));
     let dl_cancel = Arc::new(AtomicBool::new(false));
     let mut dl_handles = Vec::with_capacity(DOWNLOAD_STREAMS);
 
-    for worker_idx in 0..DOWNLOAD_STREAMS {
-        let client = build_worker_client(socks_port, 20)?;
+    for (worker_idx, client) in dl_clients.into_iter().enumerate() {
         let counter = dl_total_bytes.clone();
         let cancel = dl_cancel.clone();
         dl_handles.push(tokio::spawn(async move {
@@ -307,6 +333,7 @@ pub async fn run_speed_test(
     let mut smoothed_dl_mbps: f64 = 0.0;
 
     let mut ticker = tokio::time::interval(Duration::from_millis(SAMPLE_INTERVAL_MS));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await; // consume immediate 0ms tick
     while dl_start.elapsed().as_secs_f64() < DOWNLOAD_DURATION_SECS {
         ticker.tick().await;
@@ -319,7 +346,7 @@ pub async fn run_speed_test(
 
         let inst_mbps = (delta_bytes as f64 * 8.0) / (dt * 1_000_000.0);
         let elapsed = dl_start.elapsed().as_secs_f64();
-        if elapsed >= WARMUP_SECS && inst_mbps > 0.05 {
+        if elapsed >= DOWNLOAD_WARMUP_SECS && inst_mbps > 0.05 {
             dl_steady_samples.push(inst_mbps);
         }
 
@@ -348,6 +375,7 @@ pub async fn run_speed_test(
     dl_cancel.store(true, Ordering::Relaxed);
     for h in dl_handles {
         h.abort();
+        let _ = h.await;
     }
 
     let dl_bytes_final = dl_total_bytes.load(Ordering::Relaxed);
@@ -362,68 +390,53 @@ pub async fn run_speed_test(
         compute_trimmed_mbps(&dl_steady_samples, 0.30, 0.05).unwrap_or(dl_fallback_mbps);
 
     // =========================================================================
-    // PHASE 3: Multi-Connection Sustained Upload (6 independent TCP/HTTP1.1 streams, 6.0s)
+    // PHASE 3: Server-Acknowledged Chunked Upload (5 workers, adaptive 256 KB-1 MB POSTs, 6.0s)
     // =========================================================================
+    let mut ul_clients = Vec::with_capacity(UPLOAD_STREAMS);
+    for _ in 0..UPLOAD_STREAMS {
+        ul_clients.push(build_worker_client(socks_port, 20)?);
+    }
+
     let ul_total_bytes = Arc::new(AtomicU64::new(0));
     let ul_cancel = Arc::new(AtomicBool::new(false));
-    let shared_chunk = Bytes::from(vec![0x55u8; 256 * 1024]); // zero-copy O(1) clone per chunk
+    let shared_payload = Bytes::from(vec![0x55u8; UPLOAD_MAX_CHUNK_BYTES]);
     let mut ul_handles = Vec::with_capacity(UPLOAD_STREAMS);
 
-    for _ in 0..UPLOAD_STREAMS {
-        let client = build_worker_client(socks_port, 20)?;
+    for client in ul_clients {
         let counter = ul_total_bytes.clone();
         let cancel = ul_cancel.clone();
-        let chunk_template = shared_chunk.clone();
+        let payload_buf = shared_payload.clone();
         ul_handles.push(tokio::spawn(async move {
-            const PER_POST_BYTES: usize = 16 * 1024 * 1024;
-            const BUFFER_PREFILL_SKIP: usize = 512 * 1024;
+            let mut chunk_size: usize = UPLOAD_MIN_CHUNK_BYTES;
             while !cancel.load(Ordering::Relaxed) {
-                let mut sent_this_req: usize = 0;
-                let c_inner = counter.clone();
-                let cancel_inner = cancel.clone();
-                let chunk_ref = chunk_template.clone();
-
-                let upload_stream = futures_util::stream::poll_fn(move |_cx| {
-                    if cancel_inner.load(Ordering::Relaxed) || sent_this_req >= PER_POST_BYTES {
-                        return std::task::Poll::Ready(None);
-                    }
-                    let remaining = PER_POST_BYTES - sent_this_req;
-                    let len = remaining.min(chunk_ref.len());
-                    let prev_sent = sent_this_req;
-                    sent_this_req += len;
-
-                    // Skip initial 512 KB kernel TCP send-buffer fill before counting wire throughput
-                    if sent_this_req > BUFFER_PREFILL_SKIP {
-                        let countable = if prev_sent >= BUFFER_PREFILL_SKIP {
-                            len
-                        } else {
-                            sent_this_req - BUFFER_PREFILL_SKIP
-                        };
-                        c_inner.fetch_add(countable as u64, Ordering::Relaxed);
-                    }
-
-                    let payload = if len == chunk_ref.len() {
-                        chunk_ref.clone()
-                    } else {
-                        chunk_ref.slice(0..len)
-                    };
-                    std::task::Poll::Ready(Some(Ok::<Bytes, std::io::Error>(payload)))
-                });
-
-                let body = reqwest::Body::wrap_stream(upload_stream);
+                let send_len = chunk_size.clamp(UPLOAD_MIN_CHUNK_BYTES, UPLOAD_MAX_CHUNK_BYTES);
+                let payload = payload_buf.slice(0..send_len);
+                let req_start = Instant::now();
                 match client
                     .post("https://speed.cloudflare.com/__up")
                     .header("content-type", "application/octet-stream")
-                    .body(body)
+                    .body(payload)
                     .send()
                     .await
                 {
-                    Ok(r) => {
+                    Ok(r) if r.status().is_success() => {
                         let _ = r.bytes().await;
+                        if !cancel.load(Ordering::Relaxed) {
+                            counter.fetch_add(send_len as u64, Ordering::Relaxed);
+                        }
+                        let elapsed_ms = req_start.elapsed().as_millis();
+                        if elapsed_ms < 350 && chunk_size < UPLOAD_MAX_CHUNK_BYTES {
+                            chunk_size = (chunk_size * 2).min(UPLOAD_MAX_CHUNK_BYTES);
+                        } else if elapsed_ms > 1200 && chunk_size > UPLOAD_MIN_CHUNK_BYTES {
+                            chunk_size = (chunk_size / 2).max(UPLOAD_MIN_CHUNK_BYTES);
+                        }
                     }
-                    Err(_) => {
+                    Ok(_) | Err(_) => {
                         if cancel.load(Ordering::Relaxed) {
                             break;
+                        }
+                        if chunk_size > UPLOAD_MIN_CHUNK_BYTES {
+                            chunk_size = UPLOAD_MIN_CHUNK_BYTES;
                         }
                         tokio::time::sleep(Duration::from_millis(80)).await;
                     }
@@ -436,9 +449,12 @@ pub async fn run_speed_test(
     let mut prev_ul_bytes: u64 = 0;
     let mut prev_ul_time = ul_start;
     let mut ul_steady_samples: Vec<f64> = Vec::with_capacity(35);
+    let mut ul_post_warmup_bytes_start: Option<u64> = None;
+    let mut ul_post_warmup_time_start: Option<Instant> = None;
     let mut smoothed_ul_mbps: f64 = 0.0;
 
     let mut ul_ticker = tokio::time::interval(Duration::from_millis(SAMPLE_INTERVAL_MS));
+    ul_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ul_ticker.tick().await;
     while ul_start.elapsed().as_secs_f64() < UPLOAD_DURATION_SECS {
         ul_ticker.tick().await;
@@ -451,8 +467,14 @@ pub async fn run_speed_test(
 
         let inst_mbps = (delta_bytes as f64 * 8.0) / (dt * 1_000_000.0);
         let elapsed = ul_start.elapsed().as_secs_f64();
-        if elapsed >= WARMUP_SECS && inst_mbps > 0.05 {
-            ul_steady_samples.push(inst_mbps);
+        if elapsed >= UPLOAD_WARMUP_SECS {
+            if ul_post_warmup_bytes_start.is_none() {
+                ul_post_warmup_bytes_start = Some(total_now);
+                ul_post_warmup_time_start = Some(now);
+            }
+            if inst_mbps > 0.05 {
+                ul_steady_samples.push(inst_mbps);
+            }
         }
 
         smoothed_ul_mbps = if smoothed_ul_mbps <= 0.01 {
@@ -480,20 +502,30 @@ pub async fn run_speed_test(
     ul_cancel.store(true, Ordering::Relaxed);
     for h in ul_handles {
         h.abort();
+        let _ = h.await;
     }
 
     let ul_bytes_final = ul_total_bytes.load(Ordering::Relaxed);
-    let ul_secs_total = ul_start.elapsed().as_secs_f64().max(0.2);
-    let ul_fallback_mbps =
-        ((ul_bytes_final as f64 * 8.0) / (ul_secs_total * 1_000_000.0) * 10.0).round() / 10.0;
-    // Trim lowest 25% and highest 10% (filters residual socket-buffer spikes)
+    if ul_bytes_final == 0 {
+        return Err("Upload speedtest sent 0 acknowledged bytes through Xray tunnel".into());
+    }
+    let ul_fallback_mbps = match (ul_post_warmup_bytes_start, ul_post_warmup_time_start) {
+        (Some(b0), Some(t0)) if ul_bytes_final > b0 => {
+            let secs = t0.elapsed().as_secs_f64().max(0.2);
+            (((ul_bytes_final - b0) as f64 * 8.0) / (secs * 1_000_000.0) * 10.0).round() / 10.0
+        }
+        _ => {
+            let ul_secs_total = ul_start.elapsed().as_secs_f64().max(0.2);
+            ((ul_bytes_final as f64 * 8.0) / (ul_secs_total * 1_000_000.0) * 10.0).round() / 10.0
+        }
+    };
     let upload_mbps =
         compute_trimmed_mbps(&ul_steady_samples, 0.25, 0.10).unwrap_or(ul_fallback_mbps);
 
     let entry = SpeedTestHistoryEntry {
         id: format!("h-{}", Uuid::new_v4().simple()),
         server_name: target_node.name.clone(),
-        timestamp: Local::now().format("Today, %H:%M").to_string(),
+        timestamp: Local::now().format("%Y-%m-%d %H:%M").to_string(),
         ping: median_ping,
         jitter: jitter_ms,
         download: download_mbps,

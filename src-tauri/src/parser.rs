@@ -17,6 +17,26 @@ fn decode_b64_flexible(input: &str) -> Result<Vec<u8>, String> {
 }
 
 fn infer_region(name: &str, host: &str) -> String {
+    let lower = format!("{name} {host}").to_lowercase();
+    if lower.contains("singapore") || lower.contains("sg-") || lower.starts_with("sg ") || lower.contains(" sg") {
+        return "SG".into();
+    } else if lower.contains("tokyo") || lower.contains("japan") || lower.contains("jp-") || lower.starts_with("jp ") {
+        return "JP".into();
+    } else if lower.contains("frankfurt") || lower.contains("germany") || lower.contains("de-") || lower.starts_with("de ") {
+        return "DE".into();
+    } else if lower.contains("mumbai") || lower.contains("india") || lower.contains("in-") || lower.starts_with("in ") {
+        return "IN".into();
+    } else if lower.contains("london") || lower.contains("united kingdom") || lower.contains("uk-") || lower.contains("gb-") {
+        return "GB".into();
+    } else if lower.contains("hong kong") || lower.contains("hk-") || lower.starts_with("hk ") {
+        return "HK".into();
+    } else if lower.contains("amsterdam") || lower.contains("netherlands") || lower.contains("nl-") || lower.starts_with("nl ") {
+        return "NL".into();
+    } else if lower.contains("sri lanka") || lower.contains("colombo") || lower.contains("lk-") || lower.starts_with("lk ") {
+        return "LK".into();
+    } else if lower.contains("america") || lower.contains("united states") || lower.contains("us-") || lower.starts_with("us ") {
+        return "US".into();
+    }
     let letters: String = name
         .chars()
         .take(2)
@@ -26,26 +46,7 @@ fn infer_region(name: &str, host: &str) -> String {
     if letters.len() == 2 {
         return letters;
     }
-    let lower = format!("{name} {host}").to_lowercase();
-    if lower.contains("singapore") || lower.contains("sg") {
-        "SG".into()
-    } else if lower.contains("tokyo") || lower.contains("jp") {
-        "JP".into()
-    } else if lower.contains("frankfurt") || lower.contains("de") {
-        "DE".into()
-    } else if lower.contains("mumbai") || lower.contains("india") || lower.contains("in-") {
-        "IN".into()
-    } else if lower.contains("london") || lower.contains("uk") || lower.contains("gb") {
-        "GB".into()
-    } else if lower.contains("hong kong") || lower.contains("hk") {
-        "HK".into()
-    } else if lower.contains("amsterdam") || lower.contains("nl") {
-        "NL".into()
-    } else if lower.contains("us") || lower.contains("america") {
-        "US".into()
-    } else {
-        "SG".into()
-    }
+    "SG".into()
 }
 
 fn infer_isp(name: &str, sni: &str) -> String {
@@ -258,15 +259,23 @@ pub fn parse_vmess_uri(raw: &str) -> Result<ServerNode, String> {
 
     let address = obj["add"]
         .as_str()
-        .ok_or_else(|| "VMess missing 'add' address".to_string())?
-        .to_string();
-    let port = match &obj["port"] {
-        Value::Number(n) => n.as_u64().unwrap_or(443) as u16,
-        Value::String(s) => s.parse::<u16>().unwrap_or(443),
-        _ => 443,
-    };
+        .map(|s| s.trim().trim_start_matches('[').trim_end_matches(']').to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "VMess missing 'add' address".to_string())?;
+    let port_u64 = match &obj["port"] {
+        Value::Number(n) => n.as_u64(),
+        Value::String(s) => s.trim().parse::<u64>().ok(),
+        _ => None,
+    }
+    .ok_or_else(|| "VMess missing valid 'port'".to_string())?;
+    if !(1..=65535).contains(&port_u64) {
+        return Err(format!("VMess port out of range: {port_u64}"));
+    }
+    let port = port_u64 as u16;
     let uuid = obj["id"]
         .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .ok_or_else(|| "VMess missing 'id' UUID".to_string())?
         .to_string();
     let name = obj["ps"]
@@ -298,12 +307,46 @@ pub fn parse_vmess_uri(raw: &str) -> Result<ServerNode, String> {
         .unwrap_or(&address)
         .to_string();
     let host = obj["host"].as_str().filter(|s| !s.is_empty()).map(String::from);
-    let path = obj["path"].as_str().filter(|s| !s.is_empty()).map(String::from);
+    let raw_path = obj["path"].as_str().filter(|s| !s.is_empty()).map(String::from);
     let alpn = obj["alpn"].as_str().filter(|s| !s.is_empty()).map(String::from);
-    let header_type = obj["type"]
+    let raw_type = obj["type"]
         .as_str()
-        .filter(|s| !s.is_empty() && *s != "none")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
         .map(String::from);
+    let service_name = if transport == "grpc" {
+        raw_path
+            .as_deref()
+            .map(|p| p.trim_start_matches('/').trim().to_string())
+            .filter(|s| !s.is_empty())
+    } else {
+        None
+    };
+    let seed = if transport == "kcp" {
+        raw_path.clone()
+    } else {
+        None
+    };
+    let mode = if matches!(transport.as_str(), "grpc" | "xhttp" | "splithttp") {
+        raw_type.clone()
+    } else {
+        None
+    };
+    let authority = if transport == "grpc" {
+        host.clone()
+    } else {
+        None
+    };
+    let header_type = if matches!(transport.as_str(), "grpc" | "xhttp" | "splithttp") {
+        None
+    } else {
+        raw_type
+    };
+    let path = if matches!(transport.as_str(), "grpc" | "kcp") {
+        None
+    } else {
+        raw_path
+    };
     let encryption = obj["scy"].as_str().filter(|s| !s.is_empty()).map(String::from);
     let fingerprint = obj["fp"]
         .as_str()
@@ -354,12 +397,12 @@ pub fn parse_vmess_uri(raw: &str) -> Result<ServerNode, String> {
         spider_x: None,
         path,
         host,
-        service_name: None,
+        service_name,
         header_type,
-        mode: None,
-        authority: None,
+        mode,
+        authority,
         extra: None,
-        seed: None,
+        seed,
         encryption,
         allow_insecure,
         pinned_cert_sha256,
@@ -530,6 +573,9 @@ pub fn parse_trojan_uri(raw: &str) -> Result<ServerNode, String> {
 pub fn parse_xray_json(raw: &str) -> Result<ServerNode, String> {
     let obj: Value =
         serde_json::from_str(raw.trim()).map_err(|e| format!("Invalid Xray JSON: {e}"))?;
+    if !obj.is_object() {
+        return Err("Xray JSON must be a JSON object".into());
+    }
 
     // Case 1: Full Xray config with outbounds[]
     let target_outbound = if let Some(outbounds) = obj.get("outbounds").and_then(|v| v.as_array()) {
@@ -537,15 +583,21 @@ pub fn parse_xray_json(raw: &str) -> Result<ServerNode, String> {
             .iter()
             .find(|o| {
                 matches!(
-                    o.get("protocol").and_then(|p| p.as_str()),
-                    Some("vless" | "vmess" | "trojan")
+                    o.get("protocol").and_then(|p| p.as_str()).map(|s| s.to_ascii_lowercase()).as_deref(),
+                    Some("vless" | "vmess" | "trojan" | "shadowsocks")
                 )
             })
             .cloned()
-            .unwrap_or_else(|| obj.clone())
+            .ok_or_else(|| "Xray JSON outbounds[] contains no supported proxy outbound".to_string())?
     } else {
         obj.clone()
     };
+
+    let outbound_proto = target_outbound
+        .get("protocol")
+        .and_then(|p| p.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_else(|| "vless".to_string());
 
     let name = target_outbound["tag"]
         .as_str()
@@ -589,14 +641,19 @@ pub fn parse_xray_json(raw: &str) -> Result<ServerNode, String> {
         .or_else(|| settings.and_then(|s| s["address"].as_str()))
         .or_else(|| target_outbound["address"].as_str())
         .or_else(|| obj["address"].as_str())
-        .unwrap_or("edge.metrovpn.io")
-        .to_string();
-    let port = vnext
+        .map(|s| s.trim().trim_start_matches('[').trim_end_matches(']').to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Xray JSON is missing a server 'address'".to_string())?;
+    let port_u64 = vnext
         .and_then(|v| v["port"].as_u64())
         .or_else(|| server.and_then(|s| s["port"].as_u64()))
         .or_else(|| settings.and_then(|s| s["port"].as_u64()))
         .or_else(|| target_outbound["port"].as_u64())
-        .unwrap_or(443) as u16;
+        .unwrap_or(443);
+    if !(1..=65535).contains(&port_u64) {
+        return Err(format!("Xray JSON port out of range: {port_u64}"));
+    }
+    let port = port_u64 as u16;
     let user = vnext
         .and_then(|v| v.get("users"))
         .and_then(|u| u.as_array())
@@ -640,22 +697,56 @@ pub fn parse_xray_json(raw: &str) -> Result<ServerNode, String> {
         .map(String::from)
         .unwrap_or_else(|| infer_isp(&name, &sni));
     let region = infer_region(&name, &address);
-    let protocol = format_protocol_label(&transport, &tls_mode, vcn);
+    let base_proto_label = format_protocol_label(&transport, &tls_mode, vcn);
+    let protocol = match outbound_proto.as_str() {
+        "vmess" => format!("VMess • {base_proto_label}"),
+        "trojan" => format!("Trojan • {base_proto_label}"),
+        "shadowsocks" => format!("SS • {base_proto_label}"),
+        _ => base_proto_label,
+    };
 
+    let host_uri = if address.contains(':') && !address.starts_with('[') {
+        format!("[{address}]")
+    } else {
+        address.clone()
+    };
+    let uri_scheme = match outbound_proto.as_str() {
+        "trojan" => "trojan",
+        _ => "vless",
+    };
     let uri = format!(
-        "vless://{}@{}:{}?security={}&sni={}&type={}#{}",
+        "{uri_scheme}://{}@{host_uri}:{port}?security={tls_mode}&sni={}&type={transport}#{}",
         if uuid.is_empty() {
             "00000000-0000-0000-0000-000000000000"
         } else {
             &uuid
         },
-        address,
-        port,
-        tls_mode,
-        sni,
-        transport,
-        urlencoding_encode(&name)
+        urlencoding_encode(&sni),
+        percent_encode_fragment(&name)
     );
+
+    let ws_settings = stream.and_then(|s| s.get("wsSettings"));
+    let xhttp_settings = stream
+        .and_then(|s| s.get("xhttpSettings"))
+        .or_else(|| stream.and_then(|s| s.get("splithttpSettings")));
+    let httpupgrade_settings = stream.and_then(|s| s.get("httpupgradeSettings"));
+    let path = ws_settings
+        .and_then(|w| w["path"].as_str())
+        .or_else(|| xhttp_settings.and_then(|x| x["path"].as_str()))
+        .or_else(|| httpupgrade_settings.and_then(|h| h["path"].as_str()))
+        .map(String::from);
+    let host = ws_settings
+        .and_then(|w| {
+            w["host"]
+                .as_str()
+                .or_else(|| w.get("headers").and_then(|h| h["Host"].as_str()))
+        })
+        .or_else(|| xhttp_settings.and_then(|x| x["host"].as_str()))
+        .or_else(|| httpupgrade_settings.and_then(|h| h["host"].as_str()))
+        .map(String::from);
+    let mode = xhttp_settings
+        .and_then(|x| x["mode"].as_str())
+        .map(String::from);
 
     Ok(ServerNode {
         id: format!("node-{}", Uuid::new_v4().simple()),
@@ -673,6 +764,7 @@ pub fn parse_xray_json(raw: &str) -> Result<ServerNode, String> {
         vcn_host,
         fingerprint: tls_settings
             .and_then(|t| t["fingerprint"].as_str())
+            .or_else(|| reality_settings.and_then(|r| r["fingerprint"].as_str()))
             .unwrap_or("chrome")
             .to_string(),
         alpn: None,
@@ -686,18 +778,18 @@ pub fn parse_xray_json(raw: &str) -> Result<ServerNode, String> {
         spider_x: reality_settings
             .and_then(|r| r["spiderX"].as_str())
             .map(String::from),
-        path: stream
-            .and_then(|s| s.get("wsSettings"))
-            .and_then(|w| w["path"].as_str())
-            .map(String::from),
-        host: None,
+        path,
+        host,
         service_name: stream
             .and_then(|s| s.get("grpcSettings"))
             .and_then(|g| g["serviceName"].as_str())
             .map(String::from),
         header_type: None,
-        mode: None,
-        authority: None,
+        mode,
+        authority: stream
+            .and_then(|s| s.get("grpcSettings"))
+            .and_then(|g| g["authority"].as_str())
+            .map(String::from),
         extra: None,
         seed: None,
         encryption: None,
@@ -728,6 +820,18 @@ pub fn parse_xray_json(raw: &str) -> Result<ServerNode, String> {
 }
 
 pub fn normalize_saved_node(node: &mut ServerNode) {
+    // Raw Xray JSON outbounds store full transport/protocol config in raw_outbound;
+    // do not clobber them by re-parsing the synthetic fallback URI.
+    if node.raw_outbound.is_some() {
+        if node.transport.eq_ignore_ascii_case("raw") {
+            node.transport = "tcp".to_string();
+        } else {
+            node.transport = node.transport.trim().to_lowercase();
+        }
+        node.tls_mode = node.tls_mode.trim().to_lowercase();
+        return;
+    }
+
     let lower_uri = node.uri.trim().to_lowercase();
     let reparsed = if lower_uri.starts_with("vless://") {
         parse_vless_uri(&node.uri).ok()
@@ -836,14 +940,31 @@ pub fn update_node_uri_fields(node: &mut ServerNode) {
     if lower.starts_with("vless://") || lower.starts_with("trojan://") {
         if let Ok(mut parsed) = Url::parse(&trimmed) {
             let clean_sni = node.sni.trim();
+            // Parse raw query manually so literal '+' in values is preserved instead of converted to space
             let mut pairs: Vec<(String, String)> = parsed
-                .query_pairs()
-                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .query()
+                .unwrap_or("")
+                .split('&')
+                .filter(|seg| !seg.is_empty())
+                .map(|seg| match seg.split_once('=') {
+                    Some((k, v)) => (urlencoding_decode(k), urlencoding_decode(v)),
+                    None => (urlencoding_decode(seg), String::new()),
+                })
                 .collect();
-            if !clean_sni.is_empty() {
+
+            if clean_sni.is_empty() {
+                pairs.retain(|(k, _)| {
+                    !k.eq_ignore_ascii_case("sni")
+                        && !k.eq_ignore_ascii_case("servername")
+                        && !k.eq_ignore_ascii_case("peer")
+                });
+            } else {
                 let mut replaced = false;
                 for (k, v) in &mut pairs {
-                    if k.eq_ignore_ascii_case("sni") || k.eq_ignore_ascii_case("servername") {
+                    if k.eq_ignore_ascii_case("sni")
+                        || k.eq_ignore_ascii_case("servername")
+                        || k.eq_ignore_ascii_case("peer")
+                    {
                         *v = clean_sni.to_string();
                         replaced = true;
                     }
@@ -852,13 +973,24 @@ pub fn update_node_uri_fields(node: &mut ServerNode) {
                     pairs.push(("sni".to_string(), clean_sni.to_string()));
                 }
             }
-            {
-                let mut qp = parsed.query_pairs_mut();
-                qp.clear();
-                for (k, v) in &pairs {
-                    qp.append_pair(k, v);
-                }
-            }
+
+            let rebuilt_query = pairs
+                .iter()
+                .map(|(k, v)| {
+                    format!(
+                        "{}={}",
+                        percent_encode_fragment(k),
+                        percent_encode_fragment(v)
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("&");
+            parsed.set_query(if rebuilt_query.is_empty() {
+                None
+            } else {
+                Some(&rebuilt_query)
+            });
+
             let encoded_name = percent_encode_fragment(node.name.trim());
             parsed.set_fragment(if encoded_name.is_empty() {
                 None
@@ -878,7 +1010,9 @@ pub fn update_node_uri_fields(node: &mut ServerNode) {
                 if let Ok(mut json) = serde_json::from_slice::<Value>(&raw_bytes) {
                     if let Some(obj) = json.as_object_mut() {
                         obj.insert("ps".to_string(), Value::String(node.name.trim().to_string()));
-                        if !node.sni.trim().is_empty() {
+                        if node.sni.trim().is_empty() {
+                            obj.remove("sni");
+                        } else {
                             obj.insert(
                                 "sni".to_string(),
                                 Value::String(node.sni.trim().to_string()),
@@ -908,7 +1042,7 @@ pub fn update_node_uri_fields(node: &mut ServerNode) {
             host_part,
             node.port,
             node.tls_mode.trim(),
-            urlencoding_encode(node.sni.trim()),
+            percent_encode_fragment(node.sni.trim()),
             node.transport.trim(),
             encoded_name
         );
@@ -995,9 +1129,17 @@ fn parse_subscription_userinfo(header: &str) -> Option<(f64, f64)> {
     let mut download: u64 = 0;
     let mut total: u64 = 0;
     for part in header.split(';') {
-        let mut kv = part.trim().splitn(2, '=');
-        let k = kv.next()?.trim().to_lowercase();
-        let v = kv.next()?.trim().parse::<u64>().ok()?;
+        let trimmed = part.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((raw_k, raw_v)) = trimmed.split_once('=') else {
+            continue;
+        };
+        let k = raw_k.trim().to_lowercase();
+        let Ok(v) = raw_v.trim().parse::<u64>() else {
+            continue;
+        };
         match k.as_str() {
             "upload" => upload = v,
             "download" => download = v,
@@ -1010,23 +1152,43 @@ fn parse_subscription_userinfo(header: &str) -> Option<(f64, f64)> {
     }
     let gb = 1024.0 * 1024.0 * 1024.0;
     Some((
-        ((upload + download) as f64 / gb * 10.0).round() / 10.0,
+        ((upload.saturating_add(download)) as f64 / gb * 10.0).round() / 10.0,
         (total as f64 / gb * 10.0).round() / 10.0,
     ))
+}
+
+fn decode_qr_from_luma(luma: image::GrayImage) -> Option<String> {
+    if let Some(hit) = try_decode_luma_grid(&luma) {
+        return Some(hit);
+    }
+
+    let (width, height) = luma.dimensions();
+    // Aspect-preserving 2x upscale (clamped to 2000px max side) for small/cropped QRs
+    if width > 0 && height > 0 && (width < 900 || height < 900) {
+        let max_dim = width.max(height) as f64;
+        let scale = (2.0_f64).min(2000.0 / max_dim).max(1.0);
+        let up_w = ((width as f64) * scale).round().max(1.0) as u32;
+        let up_h = ((height as f64) * scale).round().max(1.0) as u32;
+        let upscaled =
+            image::imageops::resize(&luma, up_w, up_h, image::imageops::FilterType::Triangle);
+        if let Some(hit) = try_decode_luma_grid(&upscaled) {
+            return Some(hit);
+        }
+    }
+
+    // High-contrast binarized fallback for dimmed/low-contrast screens
+    let mut contrast = luma;
+    for p in contrast.pixels_mut() {
+        p.0[0] = if p.0[0] > 128 { 255 } else { 0 };
+    }
+    try_decode_luma_grid(&contrast)
 }
 
 pub fn decode_qr_from_bytes(bytes: &[u8]) -> Result<String, String> {
     let img = image::load_from_memory(bytes)
         .map_err(|e| format!("Could not decode image: {e}"))?
         .to_luma8();
-    let mut prepared = rqrr::PreparedImage::prepare(img);
-    let grids = prepared.detect_grids();
-    for grid in grids {
-        if let Ok((_meta, content)) = grid.decode() {
-            return Ok(content);
-        }
-    }
-    Err("No QR code detected in the provided image".into())
+    decode_qr_from_luma(img).ok_or_else(|| "No QR code detected in the provided image".into())
 }
 
 fn try_decode_luma_grid(luma: &image::GrayImage) -> Option<String> {
@@ -1053,32 +1215,9 @@ pub fn decode_qr_from_rgba(width: u32, height: u32, rgba: Vec<u8>) -> Result<Str
     let img = image::RgbaImage::from_raw(width, height, rgba)
         .ok_or_else(|| "Invalid screen image buffer".to_string())?;
     let luma = image::DynamicImage::ImageRgba8(img).to_luma8();
-
-    if let Some(hit) = try_decode_luma_grid(&luma) {
-        return Ok(hit);
-    }
-
-    // Upscale clipped/small QR regions 2x so rqrr finder patterns lock cleanly
-    if width < 900 || height < 900 {
-        let up_w = (width.saturating_mul(2)).clamp(120, 2000);
-        let up_h = (height.saturating_mul(2)).clamp(120, 2000);
-        let upscaled =
-            image::imageops::resize(&luma, up_w, up_h, image::imageops::FilterType::Triangle);
-        if let Some(hit) = try_decode_luma_grid(&upscaled) {
-            return Ok(hit);
-        }
-    }
-
-    // High-contrast binarized fallback for dimmed/low-contrast screens
-    let mut contrast = luma;
-    for p in contrast.pixels_mut() {
-        p.0[0] = if p.0[0] > 128 { 255 } else { 0 };
-    }
-    if let Some(hit) = try_decode_luma_grid(&contrast) {
-        return Ok(hit);
-    }
-
-    Err("No QR code found in the selected region. Draw the box slightly around the whole QR code and try again.".into())
+    decode_qr_from_luma(luma).ok_or_else(|| {
+        "No QR code found in the selected region. Draw the box slightly around the whole QR code and try again.".into()
+    })
 }
 
 fn urlencoding_decode(input: &str) -> String {
@@ -1231,5 +1370,92 @@ mod tests {
         let vreparsed = parse_vmess_uri(&vnode.uri).expect("updated vmess should re-parse");
         assert_eq!(vreparsed.name, "Edited VMess");
         assert_eq!(vreparsed.sni, "new.zoom.us");
+    }
+
+    #[test]
+    fn test_parser_hardening_json_vmess_sub_and_uri_sync() {
+        // 1. parse_xray_json rejects empty / non-object / missing address
+        assert!(parse_xray_json("{}").is_err());
+        assert!(parse_xray_json("[]").is_err());
+        assert!(parse_xray_json(r#"{"port": 443}"#).is_err());
+
+        // 2. parse_vmess_uri rejects port 0, strips IPv6 brackets, maps grpc/kcp fields
+        let bad_port = STANDARD.encode(
+            serde_json::json!({"add":"1.2.3.4","port":0,"id":"abc"}).to_string(),
+        );
+        assert!(parse_vmess_uri(&format!("vmess://{bad_port}")).is_err());
+
+        let vmess_grpc = STANDARD.encode(
+            serde_json::json!({
+                "v": "2",
+                "ps": "Singapore Premium",
+                "add": "[2001:db8::1]",
+                "port": "443",
+                "id": "11111111-2222-3333-4444-555555555555",
+                "net": "grpc",
+                "path": "my-grpc-svc",
+                "type": "multi",
+                "host": "auth.example.com",
+                "tls": "tls",
+                "sni": "st1.zoom.us"
+            })
+            .to_string(),
+        );
+        let gn = parse_vmess_uri(&format!("vmess://{vmess_grpc}")).expect("grpc vmess");
+        assert_eq!(gn.address, "2001:db8::1");
+        assert_eq!(gn.region, "SG");
+        assert_eq!(gn.service_name.as_deref(), Some("my-grpc-svc"));
+        assert_eq!(gn.mode.as_deref(), Some("multi"));
+        assert_eq!(gn.authority.as_deref(), Some("auth.example.com"));
+
+        let vmess_kcp = STANDARD.encode(
+            serde_json::json!({
+                "v": "2",
+                "ps": "Dialog Sri Lanka",
+                "add": "1.2.3.4",
+                "port": 443,
+                "id": "11111111-2222-3333-4444-555555555555",
+                "net": "kcp",
+                "type": "wechat-video",
+                "path": "kcp-seed-42"
+            })
+            .to_string(),
+        );
+        let kn = parse_vmess_uri(&format!("vmess://{vmess_kcp}")).expect("kcp vmess");
+        assert_eq!(kn.region, "LK");
+        assert_eq!(kn.header_type.as_deref(), Some("wechat-video"));
+        assert_eq!(kn.seed.as_deref(), Some("kcp-seed-42"));
+
+        // 3. subscription-userinfo tolerates trailing ';' and empty 'expire='
+        let sub_q = parse_subscription_userinfo("upload=1073741824; download=2147483648; total=10737418240; expire=;");
+        assert_eq!(sub_q, Some((3.0, 10.0)));
+
+        // 4. update_node_uri_fields preserves literal '+' in query, handles Trojan 'peer', and clears SNI
+        let mut tnode = parse_trojan_uri(
+            "trojan://pass%2B1@vpn.metrodens.site:443?peer=old.zoom.us&path=%2Fws+plus#Old",
+        )
+        .expect("trojan");
+        tnode.name = "Updated Trojan".into();
+        tnode.sni = "new.zoom.us".into();
+        update_node_uri_fields(&mut tnode);
+        assert!(tnode.uri.contains("new.zoom.us"));
+        assert!(!tnode.uri.contains("old.zoom.us"));
+        assert!(tnode.uri.contains("%2Bplus"));
+        tnode.sni.clear();
+        update_node_uri_fields(&mut tnode);
+        assert!(!tnode.uri.contains("peer=") && !tnode.uri.contains("sni="));
+
+        // 5. normalize_saved_node preserves raw_outbound without clobbering transport/tls
+        let mut raw_node = parse_xray_json(r#"{
+            "tag": "RawNode",
+            "protocol": "vless",
+            "settings": { "address": "vpn.metrodens.site", "port": 443, "id": "11111111-2222-3333-4444-555555555555" },
+            "streamSettings": { "network": "xhttp", "security": "tls", "tlsSettings": { "serverName": "st1.zoom.us" } }
+        }"#)
+        .expect("raw json");
+        assert!(raw_node.raw_outbound.is_some());
+        normalize_saved_node(&mut raw_node);
+        assert_eq!(raw_node.transport, "xhttp");
+        assert!(raw_node.raw_outbound.is_some());
     }
 }

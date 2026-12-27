@@ -18,9 +18,11 @@ pub async fn query_xray_stats(port: u16) -> Result<XrayTrafficTotals, String> {
         .map_err(|_| "Stats API connect timeout".to_string())?
         .map_err(|e| format!("Stats API connect failed: {e}"))?;
 
-    let (mut client, h2_conn) = h2::client::handshake(tcp)
-        .await
-        .map_err(|e| format!("H2 handshake failed: {e}"))?;
+    let (mut client, h2_conn) =
+        tokio::time::timeout(Duration::from_millis(800), h2::client::handshake(tcp))
+            .await
+            .map_err(|_| "H2 handshake timeout".to_string())?
+            .map_err(|e| format!("H2 handshake failed: {e}"))?;
 
     tokio::spawn(async move {
         let _ = h2_conn.await;
@@ -52,18 +54,44 @@ pub async fn query_xray_stats(port: u16) -> Result<XrayTrafficTotals, String> {
 
     let mut body = resp.into_body();
     let mut raw = Vec::new();
-    while let Some(chunk) = body.data().await {
-        let chunk = chunk.map_err(|e| format!("Stats body chunk failed: {e}"))?;
-        raw.extend_from_slice(&chunk);
-        let _ = body.flow_control().release_capacity(chunk.len());
+    let body_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
+    loop {
+        let remaining = body_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err("Stats API body read timeout".to_string());
+        }
+        match tokio::time::timeout(remaining, body.data()).await {
+            Ok(Some(Ok(chunk))) => {
+                raw.extend_from_slice(&chunk);
+                let _ = body.flow_control().release_capacity(chunk.len());
+            }
+            Ok(Some(Err(e))) => return Err(format!("Stats body chunk failed: {e}")),
+            Ok(None) => break,
+            Err(_) => return Err("Stats API body read timeout".to_string()),
+        }
     }
 
-    if raw.len() < 5 {
+    if raw.is_empty() {
         return Ok(XrayTrafficTotals::default());
     }
+    if raw.len() < 5 {
+        return Err("Truncated gRPC frame header in stats response".to_string());
+    }
+    if raw[0] != 0 {
+        return Err("Unsupported compressed gRPC stats frame".to_string());
+    }
+    let frame_len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+    let frame_end = 5usize
+        .checked_add(frame_len)
+        .ok_or_else(|| "Invalid gRPC frame length overflow".to_string())?;
+    if raw.len() < frame_end {
+        return Err(format!(
+            "Truncated gRPC stats payload (expected {frame_len} bytes, got {})",
+            raw.len().saturating_sub(5)
+        ));
+    }
 
-    // Strip 5-byte gRPC frame header if present
-    let msg = &raw[5..];
+    let msg = &raw[5..frame_end];
     Ok(parse_query_stats_response(msg))
 }
 

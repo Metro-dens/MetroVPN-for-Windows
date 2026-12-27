@@ -1,14 +1,18 @@
 use crate::models::{
     AppSettings, LogEntry, PersistedStore, ReleaseUpdateInfo, ServerNode, TelemetryPayload,
-    UpdateDownloadProgress, VpnStatusPayload, WindowsAppRule,
+    UpdateDownloadProgress, VpnStatusPayload, WindowsAppRule, DEFAULT_PROXY_EXCEPTIONS,
+    LEGACY_PROXY_EXCEPTIONS,
 };
 use crate::network_win::{
     backup_file_path, capture_virtual_screen_rgba, capture_virtual_screen_with_bounds,
-    configure_tun_interface, enable_system_proxy, get_active_lan_ipv4, is_elevated,
-    kill_stale_core_processes, launch_windows_update_handoff, relaunch_as_admin,
-    release_single_instance_mutex, restore_system_proxy, scan_installed_windows_apps,
-    send_windows_connected_notification, teardown_tun_routes,
+    clear_tun_routes_lock, configure_tun_interface, enable_system_proxy, get_active_lan_ipv4,
+    is_elevated, launch_windows_update_handoff, recover_tun_routes_lock, relaunch_as_admin,
+    release_single_instance_mutex, restore_system_proxy, save_tun_routes_lock,
+    scan_installed_windows_apps, send_windows_connected_notification, teardown_tun_routes,
+    tun_routes_file_path,
 };
+#[cfg(feature = "standalone-exe")]
+use crate::network_win::kill_stale_core_processes;
 #[cfg(windows)]
 use crate::network_win::CREATE_NO_WINDOW;
 use crate::parser::{
@@ -28,9 +32,10 @@ use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter, Manager, PhysicalPosition, PhysicalSize, State};
@@ -42,6 +47,33 @@ const UPDATE_MANIFEST_URL: &str =
     "https://raw.githubusercontent.com/Metro-dens/MetroVPN-for-Windows/main/update.json";
 const GITHUB_RELEASES_API_URL: &str =
     "https://api.github.com/repos/Metro-dens/MetroVPN-for-Windows/releases/latest";
+
+/// RAII guard that kills and reaps a spawned child process on early error returns
+/// unless `.take()` is called to transfer ownership into `InnerState`.
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    fn as_mut(&mut self) -> Option<&mut Child> {
+        self.0.as_mut()
+    }
+
+    fn take(&mut self) -> Option<Child> {
+        self.0.take()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct PendingSnipCapture {
@@ -70,6 +102,9 @@ pub struct InnerState {
 
 #[derive(Clone)]
 pub struct AppState {
+    pub app_data_dir: PathBuf,
+    pub connect_lock: Arc<tokio::sync::Mutex<()>>,
+    pub connect_generation: Arc<AtomicU64>,
     pub inner: Arc<Mutex<InnerState>>,
 }
 
@@ -80,30 +115,44 @@ impl AppState {
         ensure_standalone_core(&app_data_dir);
         let store_path = app_data_dir.join("metrovpn_store.json");
 
-        // Crash recovery: restore Windows proxy registry if an old lock file survived
+        // Crash recovery: restore Windows proxy registry & stale TUN routes if lock files survived
         let backup_path = backup_file_path(&app_data_dir);
-        let recovered = restore_system_proxy(&backup_path).unwrap_or(false);
+        let recovered_proxy = restore_system_proxy(&backup_path).unwrap_or(false);
+        let tun_lock_path = tun_routes_file_path(&app_data_dir);
+        let recovered_tun = recover_tun_routes_lock(&tun_lock_path);
 
         let mut store = load_store(&store_path);
         let before_servers = store.servers.clone();
+        let mut settings_migrated = false;
         for srv in &mut store.servers {
             normalize_saved_node(srv);
+        }
+        if store.settings.system_proxy_exceptions.trim() == LEGACY_PROXY_EXCEPTIONS {
+            store.settings.system_proxy_exceptions = DEFAULT_PROXY_EXCEPTIONS.to_string();
+            settings_migrated = true;
         }
         // Always enforce fixed SOCKS5 (10808) & HTTP (10809) ports matching Android XrayConfigBuilder
         store.settings.socks_port = SOCKS_PORT;
         store.settings.http_port = HTTP_PORT;
         if store.servers.is_empty() && store.settings.active_node_id.is_some() {
             store.settings.active_node_id = None;
+            settings_migrated = true;
         }
-        if store.servers != before_servers || store.servers.is_empty() {
+        if store.servers != before_servers || settings_migrated || store.servers.is_empty() {
             save_store(&store_path, &store);
         }
 
         let mut logs = VecDeque::with_capacity(MAX_LOG_LINES);
-        if recovered {
+        if recovered_proxy {
             logs.push_back(make_log(
                 "Warning",
                 "Recovered Windows System Proxy settings from a previous unclean exit",
+            ));
+        }
+        if recovered_tun {
+            logs.push_back(make_log(
+                "Warning",
+                "Recovered Windows TUN routing table from a previous unclean exit",
             ));
         }
         logs.push_back(make_log(
@@ -112,6 +161,9 @@ impl AppState {
         ));
 
         Self {
+            app_data_dir: app_data_dir.clone(),
+            connect_lock: Arc::new(tokio::sync::Mutex::new(())),
+            connect_generation: Arc::new(AtomicU64::new(0)),
             inner: Arc::new(Mutex::new(InnerState {
                 app_data_dir,
                 store_path,
@@ -151,7 +203,7 @@ impl AppState {
     }
 
     pub fn cleanup_all(&self) {
-        let (xray_child, tun_child, pinned_ips, backup_path) = {
+        let (xray_child, tun_child, pinned_ips, backup_path, tun_lock_path) = {
             let Ok(mut guard) = self.inner.lock() else {
                 return;
             };
@@ -164,6 +216,7 @@ impl AppState {
                 guard.tun_child.take(),
                 std::mem::take(&mut guard.pinned_server_ips),
                 backup_file_path(&guard.app_data_dir),
+                tun_routes_file_path(&guard.app_data_dir),
             )
         };
 
@@ -171,14 +224,38 @@ impl AppState {
             let _ = child.kill();
             let _ = child.wait();
         }
-        teardown_tun_routes(&pinned_ips);
+        if !pinned_ips.is_empty() || tun_lock_path.exists() {
+            teardown_tun_routes(&pinned_ips);
+            clear_tun_routes_lock(&tun_lock_path);
+        }
 
         if let Some(mut child) = xray_child {
             let _ = child.kill();
             let _ = child.wait();
         }
 
-        kill_stale_core_processes();
+        let _ = restore_system_proxy(&backup_path);
+    }
+
+    /// Panic-safe cleanup that never blocks/deadlocks if the panic occurred while holding `inner`.
+    pub fn cleanup_all_panic_safe(&self) {
+        if let Ok(mut guard) = self.inner.try_lock() {
+            if let Some(mut child) = guard.tun_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            let pinned = std::mem::take(&mut guard.pinned_server_ips);
+            if !pinned.is_empty() {
+                teardown_tun_routes(&pinned);
+            }
+            if let Some(mut child) = guard.xray_child.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+        let tun_lock = tun_routes_file_path(&self.app_data_dir);
+        let _ = recover_tun_routes_lock(&tun_lock);
+        let backup_path = backup_file_path(&self.app_data_dir);
         let _ = restore_system_proxy(&backup_path);
     }
 }
@@ -206,7 +283,21 @@ fn save_store(path: &Path, store: &PersistedStore) {
         let _ = std::fs::create_dir_all(parent);
     }
     if let Ok(json) = serde_json::to_string_pretty(store) {
-        let _ = std::fs::write(path, json);
+        let tmp_path = path.with_extension("json.tmp");
+        if std::fs::write(&tmp_path, &json).is_ok() {
+            if std::fs::rename(&tmp_path, path).is_err() {
+                let _ = std::fs::write(path, json);
+                let _ = std::fs::remove_file(&tmp_path);
+            }
+        } else {
+            let _ = std::fs::write(path, json);
+        }
+    }
+}
+
+pub fn emit_servers(app: &AppHandle, state: &AppState) {
+    if let Ok(guard) = state.inner.lock() {
+        let _ = app.emit("vpn://servers-updated", &guard.store.servers);
     }
 }
 
@@ -443,6 +534,41 @@ pub fn emit_status(app: &AppHandle, state: &AppState) {
     let _ = app.emit("vpn://status", &payload);
 }
 
+fn set_connect_error(app: &AppHandle, state: &AppState, msg: &str) {
+    if let Ok(mut g) = state.inner.lock() {
+        g.status = "Error".into();
+        g.error_message = Some(msg.to_string());
+    }
+    emit_status(app, state);
+}
+
+fn resolve_tun_dns_ipv4(settings: &AppSettings) -> String {
+    match settings.dns_resolver.as_str() {
+        "Cloudflare 1.1.1.2" => "1.1.1.2".to_string(),
+        "Google 8.8.8.8" => "8.8.8.8".to_string(),
+        "Quad9 9.9.9.9" => "9.9.9.9".to_string(),
+        "Custom DoH" => {
+            if let Ok(parsed) = url::Url::parse(settings.custom_doh_url.trim()) {
+                if let Some(host) = parsed.host_str() {
+                    if host.parse::<Ipv4Addr>().is_ok() {
+                        return host.to_string();
+                    }
+                }
+            }
+            "1.1.1.1".to_string()
+        }
+        _ => "1.1.1.1".to_string(),
+    }
+}
+
+pub async fn disconnect_internal(app: &AppHandle, state: &AppState, log_msg: &str) {
+    state.connect_generation.fetch_add(1, Ordering::SeqCst);
+    let _guard = state.connect_lock.lock().await;
+    state.cleanup_all();
+    state.push_log(Some(app), "Info", log_msg);
+    emit_status(app, state);
+}
+
 pub async fn connect_internal(
     app: AppHandle,
     state: AppState,
@@ -459,16 +585,30 @@ pub async fn connect_internal(
         return Err("ADMIN_REQUIRED".into());
     }
 
+    let my_connect_gen = state.connect_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let _conn_guard = state.connect_lock.lock().await;
+    if state.connect_generation.load(Ordering::SeqCst) != my_connect_gen {
+        return Err("Connection superseded by a newer request".into());
+    }
+
+    // Validate server_id exists BEFORE tearing down existing tunnel or mutating state
+    let node_exists = state
+        .inner
+        .lock()
+        .map_err(|_| "State lock poisoned".to_string())?
+        .store
+        .servers
+        .iter()
+        .any(|s| s.id == server_id);
+    if !node_exists {
+        return Err(format!("Server node '{server_id}' not found"));
+    }
+
     // Tear down any existing tunnel cleanly first
     state.cleanup_all();
 
-    let (node, settings, app_data_dir) = {
+    let (node, settings, app_data_dir, last_log_id_before) = {
         let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
-        guard.status = "Connecting".into();
-        guard.error_message = None;
-        guard.store.settings.system_mode = mode_norm.clone();
-        guard.store.settings.active_node_id = Some(server_id.clone());
-
         let node = guard
             .store
             .servers
@@ -476,10 +616,15 @@ pub async fn connect_internal(
             .find(|s| s.id == server_id)
             .cloned()
             .ok_or_else(|| format!("Server node '{server_id}' not found"))?;
+        guard.status = "Connecting".into();
+        guard.error_message = None;
+        guard.store.settings.system_mode = mode_norm.clone();
+        guard.store.settings.active_node_id = Some(server_id.clone());
         let settings = guard.store.settings.clone();
         let dir = guard.app_data_dir.clone();
+        let last_id = guard.logs.back().map(|l| l.id.clone());
         save_store(&guard.store_path, &guard.store);
-        (node, settings, dir)
+        (node, settings, dir, last_id)
     };
 
     emit_status(&app, &state);
@@ -496,9 +641,13 @@ pub async fn connect_internal(
     let http_port = HTTP_PORT;
 
     // Pre-resolve server domain IPv4s ONCE before starting Xray or modifying Windows routes.
-    // In TUN mode, passing the resolved IPv4 directly as vnext[0].address eliminates any
-    // Windows OS DNS lookup loop while preserving the domain in SNI/VCN/Host headers.
-    let pre_resolved_ipv4s: Vec<String> = if node.address.parse::<IpAddr>().is_err() {
+    // Filter strictly to IPv4 literals so IPv6 addresses are never fed to IPv4 `route add`.
+    let pre_resolved_ipv4s: Vec<String> = if let Ok(ip) = node.address.parse::<IpAddr>() {
+        match ip {
+            IpAddr::V4(v4) => vec![v4.to_string()],
+            IpAddr::V6(_) => Vec::new(),
+        }
+    } else {
         let addr_clone = node.address.clone();
         let port = node.port;
         tokio::task::spawn_blocking(move || {
@@ -519,9 +668,11 @@ pub async fn connect_internal(
         })
         .await
         .unwrap_or_default()
-    } else {
-        vec![node.address.clone()]
     };
+
+    if state.connect_generation.load(Ordering::SeqCst) != my_connect_gen {
+        return Err("Connection cancelled".into());
+    }
 
     let dial_ip_override: Option<&str> = if mode_norm == "TUN"
         && node.address.parse::<IpAddr>().is_err()
@@ -572,6 +723,10 @@ pub async fn connect_internal(
         None
     };
 
+    if state.connect_generation.load(Ordering::SeqCst) != my_connect_gen {
+        return Err("Connection cancelled".into());
+    }
+
     // Build and write runtime Xray config.json
     let mut runtime_cfg = build_xray_config_with_overrides(
         &node,
@@ -594,73 +749,79 @@ pub async fn connect_internal(
     }
 
     let config_path = app_data_dir.join("xray-runtime.json");
-    let cfg_pretty = serde_json::to_string_pretty(&runtime_cfg)
-        .map_err(|e| format!("Failed to serialize Xray config: {e}"))?;
-    std::fs::write(&config_path, cfg_pretty)
-        .map_err(|e| format!("Failed to write Xray runtime config: {e}"))?;
+    let cfg_pretty = match serde_json::to_string_pretty(&runtime_cfg) {
+        Ok(s) => s,
+        Err(e) => {
+            let msg = format!("Failed to serialize Xray config: {e}");
+            set_connect_error(&app, &state, &msg);
+            return Err(msg);
+        }
+    };
+    if let Err(e) = std::fs::write(&config_path, cfg_pretty) {
+        let msg = format!("Failed to write Xray runtime config: {e}");
+        set_connect_error(&app, &state, &msg);
+        return Err(msg);
+    }
 
     let xray_bin = match resolve_sidecar_path(&app, "xray") {
         Ok(p) => p,
         Err(e) => {
-            if let Ok(mut g) = state.inner.lock() {
-                g.status = "Error".into();
-                g.error_message = Some(e.clone());
-            }
-            emit_status(&app, &state);
+            set_connect_error(&app, &state, &e);
             return Err(e);
         }
     };
     let res_dir = resolve_resource_dir(&app);
 
-    let log_count_before = state
-        .inner
-        .lock()
-        .map(|g| g.logs.len())
-        .unwrap_or(0);
-
     let cfg_str = config_path.to_string_lossy().to_string();
-    let mut xray_child =
-        match spawn_hidden_process(&xray_bin, &["run", "-c", &cfg_str], Some(&app_data_dir), Some(&res_dir)) {
-            Ok(c) => c,
-            Err(e) => {
-                if let Ok(mut g) = state.inner.lock() {
-                    g.status = "Error".into();
-                    g.error_message = Some(e.clone());
-                }
-                emit_status(&app, &state);
-                return Err(e);
-            }
-        };
+    let mut xray_guard = match spawn_hidden_process(
+        &xray_bin,
+        &["run", "-c", &cfg_str],
+        Some(&app_data_dir),
+        Some(&res_dir),
+    ) {
+        Ok(c) => ChildGuard::new(c),
+        Err(e) => {
+            set_connect_error(&app, &state, &e);
+            return Err(e);
+        }
+    };
 
-    pipe_child_logs(&mut xray_child, app.clone(), state.clone(), "");
+    if let Some(child) = xray_guard.as_mut() {
+        pipe_child_logs(child, app.clone(), state.clone(), "");
+    }
 
     // Wait up to 2500ms for Xray to bind local SOCKS5 (10808) & HTTP (10809) ports and verify it didn't exit early
     let mut xray_ready = false;
     for _ in 0..50 {
-        if let Ok(Some(exit_status)) = xray_child.try_wait() {
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            let last_xray_err = state.inner.lock().ok().and_then(|g| {
-                g.logs
-                    .iter()
-                    .skip(log_count_before)
-                    .rev()
-                    .find(|l| {
-                        let lc = l.msg.to_lowercase();
-                        lc.contains("failed") || lc.contains("error") || lc.contains("invalid")
-                    })
-                    .or_else(|| g.logs.back())
-                    .map(|l| l.msg.clone())
-            });
-            let msg = match last_xray_err {
-                Some(detail) => format!("Xray-core exited ({exit_status}): {detail}"),
-                None => format!("Xray-core exited prematurely ({exit_status})"),
-            };
-            if let Ok(mut g) = state.inner.lock() {
-                g.status = "Error".into();
-                g.error_message = Some(msg.clone());
+        if state.connect_generation.load(Ordering::SeqCst) != my_connect_gen {
+            return Err("Connection cancelled".into());
+        }
+        if let Some(child) = xray_guard.as_mut() {
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                let last_xray_err = state.inner.lock().ok().and_then(|g| {
+                    let start_idx = last_log_id_before
+                        .as_deref()
+                        .and_then(|prev_id| g.logs.iter().rposition(|l| l.id == prev_id).map(|i| i + 1))
+                        .unwrap_or(0);
+                    g.logs
+                        .iter()
+                        .skip(start_idx)
+                        .rev()
+                        .find(|l| {
+                            let lc = l.msg.to_lowercase();
+                            lc.contains("failed") || lc.contains("error") || lc.contains("invalid")
+                        })
+                        .or_else(|| g.logs.back())
+                        .map(|l| l.msg.clone())
+                });
+                let msg = match last_xray_err {
+                    Some(detail) => format!("Xray-core exited ({exit_status}): {detail}"),
+                    None => format!("Xray-core exited prematurely ({exit_status})"),
+                };
+                set_connect_error(&app, &state, &msg);
+                return Err(msg);
             }
-            emit_status(&app, &state);
-            return Err(msg);
         }
         if tokio::net::TcpStream::connect(("127.0.0.1", socks_port))
             .await
@@ -675,15 +836,19 @@ pub async fn connect_internal(
         state.push_log(Some(&app), "Warning", "Xray-core still warming up SOCKS5 listener on 10808...");
     }
 
+    if state.connect_generation.load(Ordering::SeqCst) != my_connect_gen {
+        return Err("Connection cancelled".into());
+    }
+
     // Apply Windows traffic routing (System Proxy or Wintun TUN)
-    let mut tun_child_opt: Option<Child> = None;
+    let mut tun_guard: Option<ChildGuard> = None;
     let mut pinned_ips: Vec<String> = Vec::new();
 
     if mode_norm == "TUN" {
         let tun_bin = match resolve_sidecar_path(&app, "tun2socks") {
             Ok(p) => p,
             Err(e) => {
-                let _ = xray_child.kill();
+                set_connect_error(&app, &state, &e);
                 return Err(e);
             }
         };
@@ -719,7 +884,7 @@ pub async fn connect_internal(
         let proxy_arg = format!("socks5://127.0.0.1:{socks_port}");
         let tun_cwd = effective_tun_bin.parent().unwrap_or(&res_dir);
         // tun2socks v2.7.0 uses spf13/pflag: long flags MUST use double-dashes (--device, --proxy, --mtu)
-        let mut tun_child = spawn_hidden_process(
+        let mut spawned_tun = match spawn_hidden_process(
             &effective_tun_bin,
             &[
                 "--device",
@@ -733,62 +898,76 @@ pub async fn connect_internal(
             ],
             Some(tun_cwd),
             None,
-        )?;
-        pipe_child_logs(&mut tun_child, app.clone(), state.clone(), "[TUN] ");
-
-        tokio::time::sleep(Duration::from_millis(900)).await;
-        if let Ok(Some(exit_status)) = tun_child.try_wait() {
-            let _ = xray_child.kill();
-            let last_tun_err = state
-                .inner
-                .lock()
-                .ok()
-                .and_then(|g| {
-                    g.logs
-                        .iter()
-                        .rev()
-                        .find(|l| l.msg.starts_with("[TUN] "))
-                        .map(|l| l.msg.clone())
-                });
-            let msg = match last_tun_err {
-                Some(detail) => format!("tun2socks exited ({exit_status}): {detail}"),
-                None => format!("tun2socks exited early ({exit_status}) — ensure Wintun driver is allowed"),
-            };
-            if let Ok(mut g) = state.inner.lock() {
-                g.status = "Error".into();
-                g.error_message = Some(msg.clone());
-            }
-            emit_status(&app, &state);
-            return Err(msg);
-        }
-
-        let dns_ip = match settings.dns_resolver.as_str() {
-            "Cloudflare 1.1.1.2" => "1.1.1.2",
-            "Google 8.8.8.8" => "8.8.8.8",
-            "Quad9 9.9.9.9" => "9.9.9.9",
-            _ => "1.1.1.1",
-        };
-        pinned_ips = match configure_tun_interface(
-            "Metrovpn-TUN",
-            &node.address,
-            node.port,
-            &pre_resolved_ipv4s,
-            dns_ip,
-            settings.mtu,
         ) {
-            Ok(ips) => ips,
+            Ok(c) => ChildGuard::new(c),
             Err(e) => {
-                let _ = tun_child.kill();
-                let _ = xray_child.kill();
-                if let Ok(mut g) = state.inner.lock() {
-                    g.status = "Error".into();
-                    g.error_message = Some(e.clone());
-                }
-                emit_status(&app, &state);
+                set_connect_error(&app, &state, &e);
                 return Err(e);
             }
         };
-        tun_child_opt = Some(tun_child);
+        if let Some(child) = spawned_tun.as_mut() {
+            pipe_child_logs(child, app.clone(), state.clone(), "[TUN] ");
+        }
+
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        if state.connect_generation.load(Ordering::SeqCst) != my_connect_gen {
+            return Err("Connection cancelled".into());
+        }
+        if let Some(child) = spawned_tun.as_mut() {
+            if let Ok(Some(exit_status)) = child.try_wait() {
+                let last_tun_err = state
+                    .inner
+                    .lock()
+                    .ok()
+                    .and_then(|g| {
+                        g.logs
+                            .iter()
+                            .rev()
+                            .find(|l| l.msg.starts_with("[TUN] "))
+                            .map(|l| l.msg.clone())
+                    });
+                let msg = match last_tun_err {
+                    Some(detail) => format!("tun2socks exited ({exit_status}): {detail}"),
+                    None => format!("tun2socks exited early ({exit_status}) — ensure Wintun driver is allowed"),
+                };
+                set_connect_error(&app, &state, &msg);
+                return Err(msg);
+            }
+        }
+
+        let dns_ip = resolve_tun_dns_ipv4(&settings);
+        let server_host = node.address.clone();
+        let server_port = node.port;
+        let pre_resolved_clone = pre_resolved_ipv4s.clone();
+        let mtu = settings.mtu;
+        let tun_cfg_res = tokio::task::spawn_blocking(move || {
+            configure_tun_interface(
+                "Metrovpn-TUN",
+                &server_host,
+                server_port,
+                &pre_resolved_clone,
+                &dns_ip,
+                mtu,
+            )
+        })
+        .await
+        .map_err(|e| format!("TUN configuration task failed: {e}"));
+
+        pinned_ips = match tun_cfg_res {
+            Ok(Ok(ips)) => ips,
+            Ok(Err(e)) | Err(e) => {
+                set_connect_error(&app, &state, &e);
+                return Err(e);
+            }
+        };
+
+        if state.connect_generation.load(Ordering::SeqCst) != my_connect_gen {
+            teardown_tun_routes(&pinned_ips);
+            return Err("Connection cancelled".into());
+        }
+
+        save_tun_routes_lock(&tun_routes_file_path(&app_data_dir), &pinned_ips);
+        tun_guard = Some(spawned_tun);
         state.push_log(
             Some(&app),
             "VCN",
@@ -796,12 +975,15 @@ pub async fn connect_internal(
         );
     } else {
         let backup_path = backup_file_path(&app_data_dir);
-        enable_system_proxy(
+        if let Err(e) = enable_system_proxy(
             &backup_path,
             http_port,
             settings.bypass_lan,
             &settings.system_proxy_exceptions,
-        )?;
+        ) {
+            set_connect_error(&app, &state, &e);
+            return Err(e);
+        }
         state.push_log(
             Some(&app),
             "VCN",
@@ -822,8 +1004,8 @@ pub async fn connect_internal(
 
     let gen = {
         let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
-        guard.xray_child = Some(xray_child);
-        guard.tun_child = tun_child_opt;
+        guard.xray_child = xray_guard.take();
+        guard.tun_child = tun_guard.as_mut().and_then(ChildGuard::take);
         guard.pinned_server_ips = pinned_ips;
         guard.status = "Connected".into();
         guard.error_message = None;
@@ -870,7 +1052,7 @@ pub async fn connect_internal(
                             || lc.contains("failed to verify certificate")
                             || lc.contains("certificate is valid for")
                         {
-                            Some("TLS certificate mismatch — enable 'Allow Insecure Fallback' in Settings or verify VCN host".to_string())
+                            Some("TLS certificate mismatch — toggle 'Strict VCN Cert Pinning' off (or enable Allow Insecure) in Settings".to_string())
                         } else if lc.contains("remote error: tls:") || lc.contains("tls: ") {
                             Some(format!("TLS handshake error: {}", l.msg))
                         } else if lc.contains("invalid user") || lc.contains("rejected") {
@@ -975,17 +1157,31 @@ pub async fn verify_tunnel(
 fn spawn_telemetry_loop(app: AppHandle, state: AppState, generation: u64) {
     tauri::async_runtime::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_secs(1));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut ticks: u64 = 0;
         loop {
             interval.tick().await;
             ticks = ticks.wrapping_add(1);
 
-            let (still_active, elapsed, prev_down, prev_up) = {
-                let Ok(guard) = state.inner.lock() else {
+            let (still_active, elapsed, prev_down, prev_up, crashed_msg) = {
+                let Ok(mut guard) = state.inner.lock() else {
                     break;
                 };
                 if guard.telemetry_generation != generation || guard.status != "Connected" {
                     break;
+                }
+                let mut crash: Option<String> = None;
+                if let Some(ref mut xc) = guard.xray_child {
+                    if let Ok(Some(st)) = xc.try_wait() {
+                        crash = Some(format!("Xray-core exited unexpectedly ({st})"));
+                    }
+                }
+                if crash.is_none() {
+                    if let Some(ref mut tc) = guard.tun_child {
+                        if let Ok(Some(st)) = tc.try_wait() {
+                            crash = Some(format!("TUN adapter process exited unexpectedly ({st})"));
+                        }
+                    }
                 }
                 (
                     true,
@@ -995,24 +1191,41 @@ fn spawn_telemetry_loop(app: AppHandle, state: AppState, generation: u64) {
                         .unwrap_or(0),
                     guard.last_down_bytes,
                     guard.last_up_bytes,
+                    crash,
                 )
             };
+
+            if let Some(msg) = crashed_msg {
+                state.cleanup_all();
+                state.push_log(Some(&app), "Warning", &msg);
+                set_connect_error(&app, &state, &msg);
+                break;
+            }
 
             if !still_active {
                 break;
             }
 
-            let totals = query_xray_stats(STATS_API_PORT).await.unwrap_or_default();
-            let down_bps = totals.downlink_bytes.saturating_sub(prev_down);
-            let up_bps = totals.uplink_bytes.saturating_sub(prev_up);
+            let stats_res = query_xray_stats(STATS_API_PORT).await;
+            let (total_down, total_up, down_bps, up_bps) = match stats_res {
+                Ok(totals) => {
+                    let d = totals.downlink_bytes.saturating_sub(prev_down);
+                    let u = totals.uplink_bytes.saturating_sub(prev_up);
+                    (totals.downlink_bytes, totals.uplink_bytes, d, u)
+                }
+                Err(_) => {
+                    // Preserve previous cumulative byte totals on transient stats API errors
+                    (prev_down, prev_up, 0, 0)
+                }
+            };
             let delta_bytes = down_bps.saturating_add(up_bps);
 
             let active_quota_gb = if let Ok(mut guard) = state.inner.lock() {
                 if guard.telemetry_generation != generation {
                     break;
                 }
-                guard.last_down_bytes = totals.downlink_bytes;
-                guard.last_up_bytes = totals.uplink_bytes;
+                guard.last_down_bytes = total_down;
+                guard.last_up_bytes = total_up;
 
                 let mut quota_now = None;
                 if let Some(active_id) = guard.store.settings.active_node_id.clone() {
@@ -1046,8 +1259,8 @@ fn spawn_telemetry_loop(app: AppHandle, state: AppState, generation: u64) {
             let payload = TelemetryPayload {
                 down_bps,
                 up_bps,
-                total_down: totals.downlink_bytes,
-                total_up: totals.uplink_bytes,
+                total_down,
+                total_up,
                 elapsed_secs: elapsed,
                 active_node_quota_used_gb: active_quota_gb,
             };
@@ -1082,6 +1295,7 @@ pub async fn import_uri(
         }
         save_store(&guard.store_path, &guard.store);
     }
+    emit_servers(&app, state.inner());
     state.push_log(
         Some(&app),
         "Info",
@@ -1109,19 +1323,33 @@ pub async fn import_subscription(
     url: String,
 ) -> Result<Vec<ServerNode>, String> {
     let clean_url = url.trim().to_string();
-    let proxy_port = {
+    let (proxy_port, should_clear, is_busy) = {
         let guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
-        if guard.store.settings.sub_use_proxy && guard.status == "Connected" {
+        let px = if guard.store.settings.sub_use_proxy && guard.status == "Connected" {
             Some(HTTP_PORT)
         } else {
             None
-        }
+        };
+        (
+            px,
+            guard.store.settings.sub_clear_before_update,
+            guard.status == "Connected" || guard.status == "Connecting",
+        )
     };
     let (nodes, quota) = fetch_subscription(&clean_url, proxy_port).await?;
+    if should_clear && is_busy {
+        disconnect_internal(
+            &app,
+            state.inner(),
+            "Disconnected active tunnel before replacing subscription servers",
+        )
+        .await;
+    }
     {
         let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
         if guard.store.settings.sub_clear_before_update {
             guard.store.servers.clear();
+            guard.store.settings.active_node_id = None;
         }
         if !clean_url.is_empty() && !guard.store.settings.saved_subscriptions.contains(&clean_url) {
             guard.store.settings.saved_subscriptions.push(clean_url.clone());
@@ -1137,6 +1365,8 @@ pub async fn import_subscription(
         }
         save_store(&guard.store_path, &guard.store);
     }
+    emit_servers(&app, state.inner());
+    emit_status(&app, state.inner());
     let quota_note = quota
         .map(|(u, t)| format!(" (Quota: {u:.1}/{t:.1} GB)"))
         .unwrap_or_default();
@@ -1153,7 +1383,7 @@ pub async fn update_all_subscriptions(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<Vec<ServerNode>, String> {
-    let (subs, clear_first, proxy_port) = {
+    let (subs, clear_first, proxy_port, is_busy) = {
         let guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
         let px = if guard.store.settings.sub_use_proxy && guard.status == "Connected" {
             Some(HTTP_PORT)
@@ -1164,6 +1394,7 @@ pub async fn update_all_subscriptions(
             guard.store.settings.saved_subscriptions.clone(),
             guard.store.settings.sub_clear_before_update,
             px,
+            guard.status == "Connected" || guard.status == "Connecting",
         )
     };
     if subs.is_empty() {
@@ -1181,15 +1412,31 @@ pub async fn update_all_subscriptions(
         return Err("Failed to fetch nodes from saved subscriptions".into());
     }
 
+    if clear_first && is_busy {
+        disconnect_internal(
+            &app,
+            state.inner(),
+            "Disconnected active tunnel before refreshing all subscriptions",
+        )
+        .await;
+    }
+
     let all_nodes = {
         let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
         if clear_first {
             guard.store.servers.clear();
+            guard.store.settings.active_node_id = None;
         }
         for n in fetched_all.iter().rev() {
             guard.store.servers.insert(0, n.clone());
         }
-        if guard.store.settings.active_node_id.is_none() {
+        if guard.store.settings.active_node_id.is_none()
+            || !guard
+                .store
+                .servers
+                .iter()
+                .any(|s| Some(s.id.as_str()) == guard.store.settings.active_node_id.as_deref())
+        {
             guard.store.settings.active_node_id =
                 guard.store.servers.first().map(|s| s.id.clone());
         }
@@ -1197,6 +1444,8 @@ pub async fn update_all_subscriptions(
         guard.store.servers.clone()
     };
 
+    emit_servers(&app, state.inner());
+    emit_status(&app, state.inner());
     state.push_log(
         Some(&app),
         "Info",
@@ -1211,6 +1460,36 @@ pub async fn decode_qr_image(bytes: Vec<u8>) -> Result<String, String> {
 }
 
 #[tauri::command]
+pub async fn save_base64_png(path: String, data_url: String) -> Result<(), String> {
+    let clean_path = path.trim();
+    if clean_path.is_empty() {
+        return Err("Target file path is empty".into());
+    }
+    let b64 = data_url
+        .trim()
+        .strip_prefix("data:image/png;base64,")
+        .ok_or_else(|| "Invalid PNG data URL".to_string())?;
+    let bytes = BASE64_STD
+        .decode(b64.trim())
+        .map_err(|e| format!("Failed to decode PNG data: {e}"))?;
+    const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+    if bytes.len() < 8 || bytes[..8] != PNG_MAGIC {
+        return Err("Decoded payload is not a valid PNG image".into());
+    }
+    let target = PathBuf::from(clean_path);
+    tokio::task::spawn_blocking(move || {
+        if let Some(parent) = target.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        std::fs::write(&target, bytes).map_err(|e| format!("Failed to write PNG file: {e}"))
+    })
+    .await
+    .map_err(|e| format!("PNG save task failed: {e}"))?
+}
+
+#[tauri::command]
 pub async fn list_servers(state: State<'_, AppState>) -> Result<Vec<ServerNode>, String> {
     let guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
     Ok(guard.store.servers.clone())
@@ -1218,25 +1497,52 @@ pub async fn list_servers(state: State<'_, AppState>) -> Result<Vec<ServerNode>,
 
 #[tauri::command]
 pub async fn update_server(
+    app: AppHandle,
     state: State<'_, AppState>,
     id: String,
     name: String,
     isp: String,
     sni: String,
 ) -> Result<ServerNode, String> {
-    let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
-    let node = guard
-        .store
-        .servers
-        .iter_mut()
-        .find(|s| s.id == id)
-        .ok_or_else(|| "Server not found".to_string())?;
-    node.name = name.trim().to_string();
-    node.isp = isp.trim().to_string();
-    node.sni = sni.trim().to_string();
-    update_node_uri_fields(node);
-    let updated = node.clone();
-    save_store(&guard.store_path, &guard.store);
+    let updated = {
+        let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
+        let node = guard
+            .store
+            .servers
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "Server not found".to_string())?;
+        node.name = name.trim().to_string();
+        node.isp = isp.trim().to_string();
+        node.sni = sni.trim().to_string();
+        update_node_uri_fields(node);
+        // Keep raw_outbound SNI synchronized when editing an imported Xray JSON node
+        if let Some(ref mut raw_ob) = node.raw_outbound {
+            if let Some(ss) = raw_ob.get_mut("streamSettings") {
+                if let Some(tls) = ss.get_mut("tlsSettings").and_then(|v| v.as_object_mut()) {
+                    if node.sni.is_empty() {
+                        tls.remove("serverName");
+                    } else {
+                        tls.insert("serverName".to_string(), serde_json::json!(node.sni));
+                    }
+                }
+                if let Some(reality) = ss
+                    .get_mut("realitySettings")
+                    .and_then(|v| v.as_object_mut())
+                {
+                    if node.sni.is_empty() {
+                        reality.remove("serverName");
+                    } else {
+                        reality.insert("serverName".to_string(), serde_json::json!(node.sni));
+                    }
+                }
+            }
+        }
+        let cloned = node.clone();
+        save_store(&guard.store_path, &guard.store);
+        cloned
+    };
+    emit_servers(&app, state.inner());
     Ok(updated)
 }
 
@@ -1253,12 +1559,12 @@ pub async fn delete_server(
     };
 
     if should_disconnect {
-        state.cleanup_all();
-        state.push_log(
-            Some(&app),
-            "Info",
+        disconnect_internal(
+            &app,
+            state.inner(),
             "Disconnected active VPN tunnel because its server profile was deleted",
-        );
+        )
+        .await;
     }
 
     let remaining = {
@@ -1272,24 +1578,31 @@ pub async fn delete_server(
         guard.store.servers.clone()
     };
 
-    if should_disconnect {
-        emit_status(&app, state.inner());
-    }
+    emit_servers(&app, state.inner());
+    emit_status(&app, state.inner());
     Ok(remaining)
 }
 
 #[tauri::command]
-pub async fn toggle_star(state: State<'_, AppState>, id: String) -> Result<ServerNode, String> {
-    let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
-    let node = guard
-        .store
-        .servers
-        .iter_mut()
-        .find(|s| s.id == id)
-        .ok_or_else(|| "Server not found".to_string())?;
-    node.starred = !node.starred;
-    let updated = node.clone();
-    save_store(&guard.store_path, &guard.store);
+pub async fn toggle_star(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ServerNode, String> {
+    let updated = {
+        let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
+        let node = guard
+            .store
+            .servers
+            .iter_mut()
+            .find(|s| s.id == id)
+            .ok_or_else(|| "Server not found".to_string())?;
+        node.starred = !node.starred;
+        let cloned = node.clone();
+        save_store(&guard.store_path, &guard.store);
+        cloned
+    };
+    emit_servers(&app, state.inner());
     Ok(updated)
 }
 
@@ -1305,9 +1618,7 @@ pub async fn connect_server(
 
 #[tauri::command]
 pub async fn disconnect(app: AppHandle, state: State<'_, AppState>) -> Result<VpnStatusPayload, String> {
-    state.cleanup_all();
-    state.push_log(Some(&app), "Info", "VPN tunnel closed cleanly");
-    emit_status(&app, state.inner());
+    disconnect_internal(&app, state.inner(), "VPN tunnel closed cleanly").await;
     get_status(state).await
 }
 
@@ -1344,6 +1655,12 @@ pub async fn update_settings(
     settings.socks_port = SOCKS_PORT;
     settings.http_port = HTTP_PORT;
 
+    let want_reconnect = reconnect.unwrap_or(false);
+    let switching_to_tun = settings.system_mode.eq_ignore_ascii_case("TUN");
+    if switching_to_tun && want_reconnect && !is_elevated() {
+        return Err("ADMIN_REQUIRED".into());
+    }
+
     #[cfg(desktop)]
     {
         use tauri_plugin_autostart::ManagerExt;
@@ -1370,9 +1687,9 @@ pub async fn update_settings(
 
     emit_status(&app, state.inner());
 
-    if was_connected && reconnect.unwrap_or(false) {
+    if was_connected && want_reconnect {
         if let Some(id) = active_id {
-            let _ = connect_internal(app, state.inner().clone(), id, new_mode).await;
+            connect_internal(app, state.inner().clone(), id, new_mode).await?;
         }
     }
 
@@ -1403,13 +1720,24 @@ pub async fn reset_settings(
     app: AppHandle,
     state: State<'_, AppState>,
 ) -> Result<AppSettings, String> {
+    #[cfg(desktop)]
+    {
+        use tauri_plugin_autostart::ManagerExt;
+        let _ = app.autolaunch().disable();
+    }
     let fresh = {
         let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
         let active_id = guard.store.settings.active_node_id.clone();
         let onboarding_done = guard.store.settings.onboarding_completed;
+        let default_mode = if is_elevated() {
+            "TUN".to_string()
+        } else {
+            "PROXY".to_string()
+        };
         let defaults = AppSettings {
             active_node_id: active_id,
             onboarding_completed: onboarding_done,
+            system_mode: default_mode,
             ..AppSettings::default()
         };
         guard.store.settings = defaults.clone();
@@ -1445,13 +1773,29 @@ struct QuotaTarget {
 
 fn extract_single_host(raw: &str) -> Option<String> {
     let mut host = raw.trim();
-    if host.is_empty() || host.contains('*') || host.contains(' ') || host.contains('/') {
+    if host.is_empty() || host.contains('*') || host.contains(' ') {
         return None;
     }
-    if let Some(stripped) = host.strip_prefix("http://").or_else(|| host.strip_prefix("HTTP://")) {
-        host = stripped;
-    } else if let Some(stripped) = host.strip_prefix("https://").or_else(|| host.strip_prefix("HTTPS://")) {
-        host = stripped;
+    let lower_prefix = host.to_ascii_lowercase();
+    if lower_prefix.starts_with("http://") {
+        host = &host[7..];
+    } else if lower_prefix.starts_with("https://") {
+        host = &host[8..];
+    }
+    if let Some((before_slash, _)) = host.split_once('/') {
+        host = before_slash;
+    }
+    if host.is_empty() || host.contains('@') || host.contains('?') || host.contains('#') {
+        return None;
+    }
+    if host.starts_with('[') {
+        let end = host.find(']')?;
+        let inner = &host[1..end];
+        return if inner.contains(':') {
+            Some(inner.to_string())
+        } else {
+            None
+        };
     }
     let colon_count = host.chars().filter(|&c| c == ':').count();
     if colon_count == 1 {
@@ -1459,9 +1803,8 @@ fn extract_single_host(raw: &str) -> Option<String> {
             host = before;
         }
     }
-    let clean = host.trim_start_matches('[').trim_end_matches(']');
-    if clean.contains('.') || clean.contains(':') {
-        Some(clean.to_string())
+    if host.contains('.') || host.contains(':') {
+        Some(host.to_string())
     } else {
         None
     }
@@ -1479,46 +1822,61 @@ fn parse_ip_addr(host: &str) -> Option<IpAddr> {
     clean.parse::<IpAddr>().ok()
 }
 
+fn url_encode_query_value(val: &str) -> String {
+    url::form_urlencoded::byte_serialize(val.as_bytes()).collect()
+}
+
+fn is_metrodens_domain(host: &str) -> bool {
+    let lower = host.trim().to_ascii_lowercase();
+    lower == "metrodens.site" || lower.ends_with(".metrodens.site")
+}
+
 fn build_quota_targets(node: &ServerNode) -> Vec<QuotaTarget> {
     let clean_uuid = node.uuid.trim();
     if clean_uuid.is_empty() {
         return Vec::new();
     }
+    let encoded_uuid = url_encode_query_value(clean_uuid);
 
     let mut domain_hosts: Vec<String> = Vec::new();
-    let mut push_unique = |h: String| {
+    fn push_unique(domain_hosts: &mut Vec<String>, h: String) {
         if parse_ip_addr(&h).is_none()
             && !domain_hosts.iter().any(|existing| existing.eq_ignore_ascii_case(&h))
         {
             domain_hosts.push(h);
         }
-    };
+    }
 
     if let Some(vcn) = &node.vcn_host {
         for h in extract_valid_hosts(vcn) {
-            push_unique(h);
+            push_unique(&mut domain_hosts, h);
         }
     }
     if let Some(ws_h) = &node.host {
         if let Some(h) = extract_single_host(ws_h) {
-            push_unique(h);
+            push_unique(&mut domain_hosts, h);
         }
     }
     if let Some(addr_h) = extract_single_host(&node.address) {
-        push_unique(addr_h);
+        push_unique(&mut domain_hosts, addr_h);
     }
     if let Some(sni_h) = extract_single_host(&node.sni) {
-        let lower = sni_h.to_lowercase();
-        if lower == DEFAULT_QUOTA_HOST || lower.ends_with(".metrodens.site") {
-            push_unique(sni_h);
+        if is_metrodens_domain(&sni_h) {
+            push_unique(&mut domain_hosts, sni_h);
         }
     }
-    push_unique(DEFAULT_QUOTA_HOST.to_string());
+    // Only fall back to DEFAULT_QUOTA_HOST for MetroDens nodes (avoid leaking third-party credentials)
+    let is_metro_node = domain_hosts.iter().any(|h| is_metrodens_domain(h))
+        || node.name.to_ascii_lowercase().contains("metro")
+        || is_metrodens_domain(&node.sni);
+    if is_metro_node {
+        push_unique(&mut domain_hosts, DEFAULT_QUOTA_HOST.to_string());
+    }
 
     let mut targets = Vec::new();
     for host in &domain_hosts {
         targets.push(QuotaTarget {
-            url: format!("https://{host}/api/quota?uuid={clean_uuid}"),
+            url: format!("https://{host}/api/quota?uuid={encoded_uuid}"),
             host_domain: host.clone(),
             ip_override: None,
         });
@@ -1544,7 +1902,7 @@ fn build_quota_targets(node: &ServerNode) -> Vec<QuotaTarget> {
             }
             for sni_domain in sni_candidates {
                 targets.push(QuotaTarget {
-                    url: format!("https://{sni_domain}/api/quota?uuid={clean_uuid}"),
+                    url: format!("https://{sni_domain}/api/quota?uuid={encoded_uuid}"),
                     host_domain: sni_domain,
                     ip_override: Some(ip),
                 });
@@ -1558,15 +1916,25 @@ fn build_quota_targets(node: &ServerNode) -> Vec<QuotaTarget> {
 fn parse_quota_response(body: &str) -> Result<QuotaLookupResult, String> {
     let json: serde_json::Value =
         serde_json::from_str(body).map_err(|e| format!("Invalid quota JSON: {e}"))?;
-    let payload = json
-        .get("obj")
-        .filter(|v| v.is_object())
-        .unwrap_or(&json);
+    let obj_field = json.get("obj");
+    // 3x-ui returns {"success":true,"obj":null} when UUID does not exist on that panel
+    if matches!(obj_field, Some(serde_json::Value::Null)) {
+        return Ok(QuotaLookupResult {
+            found: false,
+            up_bytes: 0,
+            down_bytes: 0,
+            total_bytes: 0,
+            expiry_ms: 0,
+            enabled: true,
+            email: String::new(),
+        });
+    }
+    let payload = obj_field.filter(|v| v.is_object()).unwrap_or(&json);
 
     let explicit_found = if let Some(f) = json.get("found").and_then(|v| v.as_bool()) {
         f
     } else if let Some(s) = json.get("success").and_then(|v| v.as_bool()) {
-        s
+        s && obj_field.map(|v| v.is_object()).unwrap_or(true)
     } else {
         payload.get("up").is_some()
             || payload.get("down").is_some()
@@ -1644,6 +2012,10 @@ pub async fn sync_node_quota_internal(
 
     'outer: for use_proxy in proxy_modes {
         for target in &targets {
+            // Skip IP-override direct targets when tunneling through HTTP proxy (proxy ignores local resolve)
+            if use_proxy && target.ip_override.is_some() {
+                continue;
+            }
             let mut builder = reqwest::Client::builder()
                 .user_agent("MetroVPN-Windows")
                 .timeout(Duration::from_millis(4500));
@@ -1654,10 +2026,9 @@ pub async fn sync_node_quota_internal(
                 }
             } else {
                 builder = builder.no_proxy();
-            }
-
-            if let Some(ip) = target.ip_override {
-                builder = builder.resolve(&target.host_domain, SocketAddr::new(ip, 443));
+                if let Some(ip) = target.ip_override {
+                    builder = builder.resolve(&target.host_domain, SocketAddr::new(ip, 443));
+                }
             }
 
             let Ok(client) = builder.build() else {
@@ -1739,6 +2110,7 @@ pub async fn sync_node_quota_internal(
     };
 
     let _ = app.emit("vpn://quota-updated", &updated_node);
+    emit_servers(app, state);
     state.push_log(
         Some(app),
         "VCN",
@@ -1825,18 +2197,48 @@ fn is_trusted_update_url(raw: &str) -> bool {
         return false;
     };
     let normalized = host.trim_end_matches('.').to_ascii_lowercase();
-    TRUSTED_UPDATE_HOSTS.contains(&normalized.as_str())
+    if !TRUSTED_UPDATE_HOSTS.contains(&normalized.as_str()) {
+        return false;
+    }
+    let path_lower = parsed.path().to_ascii_lowercase();
+    match normalized.as_str() {
+        "github.com" | "raw.githubusercontent.com" => {
+            path_lower.starts_with("/metro-dens/metrovpn-for-windows/")
+        }
+        "api.github.com" => path_lower.starts_with("/repos/metro-dens/metrovpn-for-windows/"),
+        _ => true,
+    }
 }
 
 fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
-    let parse_parts = |s: &str| -> Vec<u32> {
-        s.trim_start_matches(['v', 'V'])
-            .split(['.', '-', '+'])
-            .filter_map(|p| p.parse::<u32>().ok())
-            .collect()
-    };
-    let pa = parse_parts(a);
-    let pb = parse_parts(b);
+    fn split_core_and_pre(s: &str) -> (Vec<u32>, Option<String>) {
+        let no_build = s
+            .trim()
+            .trim_start_matches(['v', 'V'])
+            .split('+')
+            .next()
+            .unwrap_or("");
+        match no_build.split_once('-') {
+            Some((core, pre)) => (
+                core.split('.').filter_map(|p| p.parse::<u32>().ok()).collect(),
+                if pre.trim().is_empty() {
+                    None
+                } else {
+                    Some(pre.trim().to_string())
+                },
+            ),
+            None => (
+                no_build
+                    .split('.')
+                    .filter_map(|p| p.parse::<u32>().ok())
+                    .collect(),
+                None,
+            ),
+        }
+    }
+
+    let (pa, pre_a) = split_core_and_pre(a);
+    let (pb, pre_b) = split_core_and_pre(b);
     let max_len = pa.len().max(pb.len());
     for i in 0..max_len {
         let va = pa.get(i).copied().unwrap_or(0);
@@ -1846,7 +2248,27 @@ fn compare_versions(a: &str, b: &str) -> std::cmp::Ordering {
             non_eq => return non_eq,
         }
     }
-    std::cmp::Ordering::Equal
+    match (pre_a, pre_b) {
+        (None, None) => std::cmp::Ordering::Equal,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (Some(ra), Some(rb)) => {
+            let ta: Vec<&str> = ra.split('.').collect();
+            let tb: Vec<&str> = rb.split('.').collect();
+            for (xa, xb) in ta.iter().zip(tb.iter()) {
+                let ord = match (xa.parse::<u64>().ok(), xb.parse::<u64>().ok()) {
+                    (Some(na), Some(nb)) => na.cmp(&nb),
+                    (Some(_), None) => std::cmp::Ordering::Less,
+                    (None, Some(_)) => std::cmp::Ordering::Greater,
+                    (None, None) => xa.to_ascii_lowercase().cmp(&xb.to_ascii_lowercase()),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            ta.len().cmp(&tb.len())
+        }
+    }
 }
 
 fn select_best_windows_asset(assets: Option<&Vec<serde_json::Value>>) -> Option<(String, String)> {
@@ -1898,8 +2320,18 @@ fn build_update_http_client(
     use_proxy: bool,
     timeout_secs: u64,
 ) -> Result<reqwest::Client, String> {
+    let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("Too many redirects during update request")
+        } else if !is_trusted_update_url(attempt.url().as_str()) {
+            attempt.error("Blocked redirect to untrusted update host")
+        } else {
+            attempt.follow()
+        }
+    });
     let mut builder = reqwest::Client::builder()
         .user_agent(format!("Metrovpn-Desktop/{current_ver}"))
+        .redirect(redirect_policy)
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(timeout_secs));
     if use_proxy {
@@ -2178,7 +2610,18 @@ pub async fn check_github_update(state: State<'_, AppState>) -> Result<ReleaseUp
             }
         }
         (Some(g), None) => Ok(g),
-        (None, Some(m)) => Ok(m),
+        (None, Some(mut m)) => {
+            if m.update_available {
+                let live = match working_client.as_ref() {
+                    Some(c) => check_url_exists(c, &m.download_url).await,
+                    None => false,
+                };
+                if !live {
+                    m.update_available = false;
+                }
+            }
+            Ok(m)
+        }
         (None, None) => Err(last_err),
     }
 }
@@ -2261,8 +2704,14 @@ async fn verify_optional_release_sha256(
     asset_name: &str,
     actual_sha256: &str,
 ) -> Result<(), String> {
-    let Some((prefix, _)) = download_url.rsplit_once('/') else {
+    let Some((prefix, url_tail)) = download_url.rsplit_once('/') else {
         return Ok(());
+    };
+    let url_basename = url_tail.split('?').next().unwrap_or(url_tail).trim();
+    let lookup_name = if !url_basename.is_empty() {
+        url_basename
+    } else {
+        asset_name
     };
     let sums_url = format!("{prefix}/SHA256SUMS.txt");
     if !is_trusted_update_url(&sums_url) {
@@ -2278,10 +2727,10 @@ async fn verify_optional_release_sha256(
     let Ok(body) = resp.text().await else {
         return Ok(());
     };
-    if let Some(expected) = parse_sha256_for_asset(&body, asset_name) {
+    if let Some(expected) = parse_sha256_for_asset(&body, lookup_name) {
         if !expected.eq_ignore_ascii_case(actual_sha256) {
             return Err(format!(
-                "SHA-256 checksum mismatch for {asset_name} (expected {}..., got {}...)",
+                "SHA-256 checksum mismatch for {lookup_name} (expected {}..., got {}...)",
                 &expected[..12],
                 &actual_sha256[..12]
             ));
@@ -2299,7 +2748,7 @@ pub async fn download_and_install_update(
 ) -> Result<String, String> {
     let clean_url = download_url.trim().to_string();
     if !is_trusted_update_url(&clean_url) {
-        let err = "Blocked untrusted update download URL (must be HTTPS on GitHub)".to_string();
+        let err = "Blocked untrusted update download URL (must be HTTPS on MetroVPN GitHub)".to_string();
         let _ = app.emit(
             "update://progress",
             &UpdateDownloadProgress {
@@ -2451,7 +2900,15 @@ pub async fn download_and_install_update(
             continue;
         }
 
-        let sha256_hex = match verify_downloaded_binary(&part_path, &safe_name) {
+        let part_clone = part_path.clone();
+        let name_clone = safe_name.clone();
+        let verify_res = tokio::task::spawn_blocking(move || {
+            verify_downloaded_binary(&part_clone, &name_clone)
+        })
+        .await
+        .map_err(|e| format!("Update verification task failed: {e}"))?;
+
+        let sha256_hex = match verify_res {
             Ok(hex) => hex,
             Err(err) => {
                 let _ = std::fs::remove_file(&part_path);
@@ -2514,11 +2971,8 @@ pub async fn download_and_install_update(
         &format!("Update verified at {out_str}. Handing off to Windows updater..."),
     );
 
-    // Tear down active VPN tunnel, remove tray icon, and release single-instance mutex
-    // BEFORE launching the detached updater helper so Windows can cleanly overwrite binaries.
-    state.cleanup_all();
-    let _ = app.remove_tray_by_id("metrovpn-tray");
-    release_single_instance_mutex();
+    // Tear down active VPN tunnel before handoff; only remove tray/mutex AFTER handoff succeeds
+    disconnect_internal(&app, state.inner(), "Closed VPN tunnel for app update").await;
 
     let is_standalone_replace = cfg!(feature = "standalone-exe")
         && safe_name.to_lowercase().contains("standalone")
@@ -2537,8 +2991,12 @@ pub async fn download_and_install_update(
                 error: Some(err.clone()),
             },
         );
+        emit_status(&app, state.inner());
         return Err(err);
     }
+
+    let _ = app.remove_tray_by_id("metrovpn-tray");
+    release_single_instance_mutex();
 
     let app_exit = app.clone();
     tauri::async_runtime::spawn(async move {
@@ -2574,9 +3032,13 @@ pub async fn is_admin() -> Result<bool, String> {
 
 #[tauri::command]
 pub async fn restart_as_admin(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    state.cleanup_all();
+    disconnect_internal(&app, state.inner(), "Restarting Metrovpn as Administrator").await;
+    if let Err(err) = relaunch_as_admin() {
+        state.push_log(Some(&app), "Warning", &format!("Admin elevation cancelled: {err}"));
+        emit_status(&app, state.inner());
+        return Err(err);
+    }
     let _ = app.remove_tray_by_id("metrovpn-tray");
-    relaunch_as_admin()?;
     app.exit(0);
     Ok(())
 }
@@ -2588,11 +3050,35 @@ pub async fn scan_windows_apps(state: State<'_, AppState>) -> Result<Vec<Windows
         guard.store.settings.windows_apps.clone()
     };
 
-    let merged = tokio::task::spawn_blocking(move || scan_installed_windows_apps(&existing))
+    let scanned = tokio::task::spawn_blocking(move || scan_installed_windows_apps(&existing))
         .await
         .map_err(|e| format!("Failed to scan installed Windows apps: {e}"))?;
 
+    // Merge with latest user toggles/custom apps that may have changed while scanning
     let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
+    let mut latest_by_exe: std::collections::HashMap<String, WindowsAppRule> =
+        std::collections::HashMap::new();
+    for rule in &guard.store.settings.windows_apps {
+        latest_by_exe.insert(rule.exe.to_ascii_lowercase(), rule.clone());
+    }
+    let mut merged: Vec<WindowsAppRule> = Vec::with_capacity(scanned.len());
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for mut item in scanned {
+        let key = item.exe.to_ascii_lowercase();
+        if let Some(latest) = latest_by_exe.get(&key) {
+            item.bypassed = latest.bypassed;
+            if latest.category == "Custom" {
+                item.category = "Custom".into();
+            }
+        }
+        seen.insert(key);
+        merged.push(item);
+    }
+    for (key, rule) in latest_by_exe {
+        if !seen.contains(&key) && (rule.bypassed || rule.category == "Custom") {
+            merged.push(rule);
+        }
+    }
     guard.store.settings.windows_apps = merged.clone();
     save_store(&guard.store_path, &guard.store);
     Ok(merged)
@@ -2696,6 +3182,9 @@ pub async fn start_screen_snip(
     let _ = snip_win.set_size(PhysicalSize::new(vw, vh));
     let _ = snip_win.emit("vpn://snip-ready", &preview_data_url);
     let _ = snip_win.show();
+    // Re-apply virtual-screen bounds AFTER show() so Windows multi-monitor DPI clamping doesn't shrink the overlay
+    let _ = snip_win.set_position(PhysicalPosition::new(vx, vy));
+    let _ = snip_win.set_size(PhysicalSize::new(vw, vh));
     let _ = snip_win.set_always_on_top(true);
     let _ = snip_win.set_focus();
     Ok(())
@@ -2810,13 +3299,15 @@ pub async fn add_custom_windows_app(
         .to_string();
 
     let mut guard = state.inner.lock().map_err(|_| "State lock poisoned")?;
-    if !guard
+    if let Some(existing) = guard
         .store
         .settings
         .windows_apps
-        .iter()
-        .any(|a| a.exe.eq_ignore_ascii_case(&exe))
+        .iter_mut()
+        .find(|a| a.exe.eq_ignore_ascii_case(&exe))
     {
+        existing.bypassed = true;
+    } else {
         guard.store.settings.windows_apps.insert(
             0,
             WindowsAppRule {
@@ -2827,8 +3318,8 @@ pub async fn add_custom_windows_app(
                 bypassed: true,
             },
         );
-        save_store(&guard.store_path, &guard.store);
     }
+    save_store(&guard.store_path, &guard.store);
     Ok(guard.store.settings.windows_apps.clone())
 }
 
@@ -2836,6 +3327,7 @@ pub async fn add_custom_windows_app(
 pub async fn quit_app(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     state.cleanup_all();
     let _ = app.remove_tray_by_id("metrovpn-tray");
+    release_single_instance_mutex();
     app.exit(0);
     Ok(())
 }
@@ -2857,6 +3349,9 @@ mod updater_tests {
         ));
         assert!(!is_trusted_update_url("https://evil.example.com/Metrovpn.exe"));
         assert!(!is_trusted_update_url(
+            "https://github.com/attacker/other-repo/releases/download/v1.0/Metrovpn.exe"
+        ));
+        assert!(!is_trusted_update_url(
             "https://user:pass@github.com/Metro-dens/MetroVPN-for-Windows/releases/latest"
         ));
     }
@@ -2867,6 +3362,28 @@ mod updater_tests {
         assert_eq!(compare_versions("v2.7.6", "2.7.6"), std::cmp::Ordering::Equal);
         assert_eq!(compare_versions("2.7.5", "2.7.6"), std::cmp::Ordering::Less);
         assert_eq!(compare_versions("2.10.0", "2.9.9"), std::cmp::Ordering::Greater);
+        assert_eq!(compare_versions("2.7.8", "2.7.8-rc.1"), std::cmp::Ordering::Greater);
+        assert_eq!(compare_versions("2.7.8-rc.1", "2.7.8"), std::cmp::Ordering::Less);
+        assert_eq!(compare_versions("2.7.8-rc.2", "2.7.8-rc.1"), std::cmp::Ordering::Greater);
+    }
+
+    #[test]
+    fn test_quota_parser_and_targets_security() {
+        // 3x-ui {"success":true,"obj":null} must not be treated as found
+        let res = parse_quota_response(r#"{"success":true,"msg":"","obj":null}"#).unwrap();
+        assert!(!res.found);
+
+        // extract_single_host strips schemes and handles IPv6 brackets
+        assert_eq!(extract_single_host("https://vpn.metrodens.site:443/path").as_deref(), Some("vpn.metrodens.site"));
+        assert_eq!(extract_single_host("[2606:4700::1]:443").as_deref(), Some("2606:4700::1"));
+
+        // Third-party node must NOT send UUID to DEFAULT_QUOTA_HOST (vpn.metrodens.site)
+        let third_party = crate::parser::parse_vless_uri(
+            "vless://secret-uuid+1@thirdparty.example.com:443?security=tls&sni=thirdparty.example.com#Other"
+        ).unwrap();
+        let targets = build_quota_targets(&third_party);
+        assert!(targets.iter().all(|t| t.host_domain != DEFAULT_QUOTA_HOST));
+        assert!(targets.iter().any(|t| t.url.contains("uuid=secret-uuid%2B1")));
     }
 
     #[test]

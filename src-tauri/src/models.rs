@@ -190,8 +190,14 @@ fn default_true() -> bool {
     true
 }
 
+pub const LEGACY_PROXY_EXCEPTIONS: &str =
+    "<local>;localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*";
+
+pub const DEFAULT_PROXY_EXCEPTIONS: &str =
+    "<local>;localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*";
+
 fn default_proxy_exceptions() -> String {
-    "<local>;localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*".to_string()
+    DEFAULT_PROXY_EXCEPTIONS.to_string()
 }
 
 fn default_routing_mode() -> String {
@@ -203,7 +209,7 @@ fn default_frag_packets() -> String {
 }
 
 fn default_frag_length() -> String {
-    "10-50".to_string()
+    "10-20".to_string()
 }
 
 fn default_frag_interval() -> String {
@@ -236,7 +242,7 @@ impl Default for AppSettings {
             system_mode: "TUN".to_string(),
             tunnel_profile: "Strict VCN".to_string(),
             lan_proxy_sharing: false,
-            split_tunneling: true,
+            split_tunneling: false,
             bypass_lan: true,
             dns_resolver: "Cloudflare 1.1.1.1".to_string(),
             custom_doh_url: default_custom_doh(),

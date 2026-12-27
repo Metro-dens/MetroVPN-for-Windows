@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Release tag to create (e.g. v2.7.7)"
+        description: "Release tag to create (e.g. v2.7.9)"
         required: true
-        default: "v2.7.7"
+        default: "v2.7.9"
         type: string
       draft:
         description: "Create as a draft release (hidden until published)"
@@ -52,7 +52,16 @@ jobs:
       - name: Fetch Xray-core, tun2socks, Wintun & GeoIP assets
         shell: pwsh
         run: |
-          ./scripts/fetch-core.ps1
+          ./scripts/fetch-core.ps1 -Force
+
+      - name: Verify Xray-core v26.12.22 binary version
+        shell: pwsh
+        run: |
+          $ver = (& "./src-tauri/binaries/xray-x86_64-pc-windows-msvc.exe" version 2>&1 | Out-String)
+          Write-Host $ver
+          if ($ver -notmatch "26\.12\.22") {
+            throw "Expected Xray-core 26.12.22, got: $ver"
+          }
 
       - name: Install frontend dependencies
         run: npm ci
@@ -85,7 +94,7 @@ jobs:
             - **Automatic Standalone Core Refresh:** Standalone EXE automatically refreshes extracted core binaries in `%AppData%\site.metrodens.metrovpn\core\` on first launch.
 
             > **SmartScreen Note:** If Windows Defender SmartScreen prompts on an unsigned build, verify the SHA-256 checksum against `SHA256SUMS.txt` and click **More info → Run anyway**.
-          releaseDraft: ${{ github.event_name == 'workflow_dispatch' && inputs.draft || false }}
+          releaseDraft: true
           prerelease: ${{ github.event_name == 'workflow_dispatch' && inputs.prerelease || false }}
           args: --target x86_64-pc-windows-msvc
 

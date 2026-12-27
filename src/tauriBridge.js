@@ -3,7 +3,7 @@ import { listen as tauriListen } from '@tauri-apps/api/event';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import { WebviewWindow } from '@tauri-apps/api/webviewWindow';
 import { readText, writeText } from '@tauri-apps/plugin-clipboard-manager';
-import { open as openDialog } from '@tauri-apps/plugin-dialog';
+import { open as openDialog, save as saveDialog } from '@tauri-apps/plugin-dialog';
 import { open as openShellUrl } from '@tauri-apps/plugin-shell';
 
 export const IN_TAURI = isTauri();
@@ -46,7 +46,7 @@ export async function readClipboard() {
   if (IN_TAURI) {
     try {
       const txt = await readText();
-      if (txt) return txt;
+      return txt ?? '';
     } catch {
       // Fallback below
     }
@@ -69,6 +69,16 @@ export async function pickExeFile() {
     filters: [{ name: 'Windows Applications', extensions: ['exe'] }],
   });
   return typeof selected === 'string' ? selected : null;
+}
+
+export async function savePngDialog(defaultName = 'metrovpn-qr.png') {
+  if (!IN_TAURI) return null;
+  const selected = await saveDialog({
+    title: 'Save QR Code PNG',
+    defaultPath: defaultName,
+    filters: [{ name: 'PNG Image', extensions: ['png'] }],
+  });
+  return typeof selected === 'string' && selected.trim() ? selected : null;
 }
 
 export async function openExternalUrl(url) {
@@ -101,13 +111,29 @@ export async function showMainWindowFromTray() {
   if (!IN_TAURI) return;
   const mainWin = await WebviewWindow.getByLabel('main');
   if (mainWin) {
-    await mainWin.show();
-    await mainWin.unminimize();
-    await mainWin.setFocus();
+    try {
+      await mainWin.show();
+    } catch {
+      // ignore show failure
+    }
+    try {
+      await mainWin.unminimize();
+    } catch {
+      // ignore unminimize failure so focus & tray hide still complete
+    }
+    try {
+      await mainWin.setFocus();
+    } catch {
+      // ignore focus failure
+    }
   }
   const cur = getCurrentWindow();
   if (cur.label === 'tray') {
-    await cur.hide();
+    try {
+      await cur.hide();
+    } catch {
+      // ignore hide failure
+    }
   }
 }
 

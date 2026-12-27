@@ -132,22 +132,36 @@ mod win_impl {
 
         let proxy_addr = format!("127.0.0.1:{http_port}");
         let trimmed_custom = custom_exceptions.trim();
-        let override_str = if !bypass_lan {
-            "<local>".to_string()
+        let override_opt: Option<String> = if !bypass_lan {
+            None
         } else if !trimmed_custom.is_empty() {
-            trimmed_custom.replace(['\r', '\n'], ";")
+            Some(trimmed_custom.replace(['\r', '\n'], ";"))
         } else {
-            "<local>;localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.2*;172.30.*;172.31.*;192.168.*".to_string()
+            Some(crate::models::DEFAULT_PROXY_EXCEPTIONS.to_string())
         };
 
         // Clear any leftover PAC AutoConfigURL (v2rayN best practice) so ProxyServer takes precedence
         let _ = key.delete_value("AutoConfigURL");
-        key.set_value("ProxyEnable", &1u32)
-            .map_err(|e| format!("Failed to set ProxyEnable: {e}"))?;
-        key.set_value("ProxyServer", &proxy_addr)
-            .map_err(|e| format!("Failed to set ProxyServer: {e}"))?;
-        key.set_value("ProxyOverride", &override_str)
-            .map_err(|e| format!("Failed to set ProxyOverride: {e}"))?;
+        let apply_res: Result<(), String> = (|| {
+            key.set_value("ProxyEnable", &1u32)
+                .map_err(|e| format!("Failed to set ProxyEnable: {e}"))?;
+            key.set_value("ProxyServer", &proxy_addr)
+                .map_err(|e| format!("Failed to set ProxyServer: {e}"))?;
+            match override_opt {
+                Some(ref ov) => key
+                    .set_value("ProxyOverride", ov)
+                    .map_err(|e| format!("Failed to set ProxyOverride: {e}"))?,
+                None => {
+                    let _ = key.delete_value("ProxyOverride");
+                }
+            }
+            Ok(())
+        })();
+
+        if let Err(err) = apply_res {
+            let _ = restore_system_proxy(backup_path);
+            return Err(err);
+        }
 
         notify_wininet();
         Ok(())
@@ -378,8 +392,10 @@ mod win_impl {
 
     pub fn relaunch_as_admin() -> Result<(), String> {
         release_single_instance_mutex();
-        let exe = std::env::current_exe()
-            .map_err(|e| format!("Failed to resolve current executable: {e}"))?;
+        let exe = std::env::current_exe().map_err(|e| {
+            let _ = acquire_single_instance_or_focus();
+            format!("Failed to resolve current executable: {e}")
+        })?;
         let verb = to_wide("runas");
         let file = to_wide(&exe.to_string_lossy());
         let params = to_wide("--relaunch");
@@ -394,6 +410,7 @@ mod win_impl {
             )
         };
         if (res as isize) <= 32 {
+            let _ = acquire_single_instance_or_focus();
             return Err("UAC elevation was cancelled or denied by Windows".into());
         }
         Ok(())
@@ -523,6 +540,13 @@ mod win_impl {
             }
         }
 
+        if orig_gw.is_empty() {
+            return Err(
+                "Could not detect an active physical IPv4 default gateway; refusing to add TUN routes to prevent a routing loop"
+                    .into(),
+            );
+        }
+
         // Poll up to 12 times (3.0s total) for Wintun adapter to finish registering in Windows TCP/IP stack
         let mut addr_assigned = false;
         for _ in 0..12 {
@@ -599,7 +623,9 @@ mod win_impl {
         let mut target_ips: Vec<String> = Vec::new();
         for ip in pre_resolved_ips {
             let clean = ip.trim();
-            if !clean.is_empty() && !target_ips.iter().any(|x| x == clean) {
+            if clean.parse::<std::net::Ipv4Addr>().is_ok()
+                && !target_ips.iter().any(|x| x == clean)
+            {
                 target_ips.push(clean.to_string());
             }
         }
@@ -616,44 +642,59 @@ mod win_impl {
             }
         }
 
+        if target_ips.is_empty() {
+            return Err(format!(
+                "Could not resolve an IPv4 address for VPN server '{server_host}' to pin outside TUN"
+            ));
+        }
+
         let mut pinned_ips = Vec::new();
-        if !orig_gw.is_empty() {
-            let orig_if_str = orig_if_idx.map(|i| i.to_string());
-            for ip in &target_ips {
-                let _ = Command::new("route")
-                    .args(["delete", ip, "mask", "255.255.255.255"])
+        let orig_if_str = orig_if_idx.map(|i| i.to_string());
+        for ip in &target_ips {
+            let _ = Command::new("route")
+                .args(["delete", ip, "mask", "255.255.255.255"])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+
+            let pinned_ok = if let Some(ref idx) = orig_if_str {
+                Command::new("route")
+                    .args([
+                        "add",
+                        ip,
+                        "mask",
+                        "255.255.255.255",
+                        &orig_gw,
+                        "metric",
+                        "1",
+                        "if",
+                        idx,
+                    ])
                     .creation_flags(CREATE_NO_WINDOW)
-                    .output();
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            } else {
+                false
+            };
 
-                let pinned_ok = if let Some(ref idx) = orig_if_str {
-                    Command::new("route")
-                        .args([
-                            "add",
-                            ip,
-                            "mask",
-                            "255.255.255.255",
-                            &orig_gw,
-                            "metric",
-                            "1",
-                            "if",
-                            idx,
-                        ])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output()
-                        .map(|o| o.status.success())
-                        .unwrap_or(false)
-                } else {
-                    false
-                };
+            let final_ok = if pinned_ok {
+                true
+            } else {
+                Command::new("route")
+                    .args(["add", ip, "mask", "255.255.255.255", &orig_gw, "metric", "1"])
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .output()
+                    .map(|o| o.status.success())
+                    .unwrap_or(false)
+            };
 
-                if !pinned_ok {
-                    let _ = Command::new("route")
-                        .args(["add", ip, "mask", "255.255.255.255", &orig_gw, "metric", "1"])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .output();
-                }
-                pinned_ips.push(ip.clone());
+            if !final_ok {
+                teardown_tun_routes(&pinned_ips);
+                return Err(format!(
+                    "Failed to pin VPN server route {ip}/32 via physical gateway {orig_gw}"
+                ));
             }
+            pinned_ips.push(ip.clone());
         }
 
         // Resolve Metrovpn-TUN interface index instantly via Win32 IP Helper (PowerShell fallback)
@@ -674,25 +715,34 @@ mod win_impl {
                     .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
             });
 
-        // Route all IPv4 traffic via split-default prefix into Metrovpn-TUN and verify success
-        if let Some(ref idx) = tun_if_idx {
+        // Route all IPv4 traffic via split-default prefix into Metrovpn-TUN and roll back on any failure
+        let add_default_routes: Result<(), String> = if let Some(ref idx) = tun_if_idx {
             run_route_checked(
                 &["add", "0.0.0.0", "mask", "128.0.0.0", "198.18.0.2", "metric", "5", "if", idx],
                 "TUN 0.0.0.0/1",
-            )?;
-            run_route_checked(
-                &["add", "128.0.0.0", "mask", "128.0.0.0", "198.18.0.2", "metric", "5", "if", idx],
-                "TUN 128.0.0.0/1",
-            )?;
+            )
+            .and_then(|_| {
+                run_route_checked(
+                    &["add", "128.0.0.0", "mask", "128.0.0.0", "198.18.0.2", "metric", "5", "if", idx],
+                    "TUN 128.0.0.0/1",
+                )
+            })
         } else {
             run_route_checked(
                 &["add", "0.0.0.0", "mask", "128.0.0.0", "198.18.0.2", "metric", "5"],
                 "TUN 0.0.0.0/1",
-            )?;
-            run_route_checked(
-                &["add", "128.0.0.0", "mask", "128.0.0.0", "198.18.0.2", "metric", "5"],
-                "TUN 128.0.0.0/1",
-            )?;
+            )
+            .and_then(|_| {
+                run_route_checked(
+                    &["add", "128.0.0.0", "mask", "128.0.0.0", "198.18.0.2", "metric", "5"],
+                    "TUN 128.0.0.0/1",
+                )
+            })
+        };
+
+        if let Err(err) = add_default_routes {
+            teardown_tun_routes(&pinned_ips);
+            return Err(err);
         }
 
         Ok(pinned_ips)
@@ -1177,4 +1227,36 @@ pub use win_impl::{
 
 pub fn backup_file_path(app_data_dir: &Path) -> std::path::PathBuf {
     app_data_dir.join("proxy_backup.lock.json")
+}
+
+pub fn tun_routes_file_path(app_data_dir: &Path) -> std::path::PathBuf {
+    app_data_dir.join("tun_routes.lock.json")
+}
+
+pub fn save_tun_routes_lock(lock_path: &Path, pinned_ips: &[String]) {
+    if let Some(parent) = lock_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(pinned_ips) {
+        let _ = std::fs::write(lock_path, json);
+    }
+}
+
+pub fn clear_tun_routes_lock(lock_path: &Path) {
+    if lock_path.exists() {
+        let _ = std::fs::remove_file(lock_path);
+    }
+}
+
+pub fn recover_tun_routes_lock(lock_path: &Path) -> bool {
+    if !lock_path.exists() {
+        return false;
+    }
+    let pinned: Vec<String> = std::fs::read_to_string(lock_path)
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default();
+    teardown_tun_routes(&pinned);
+    let _ = std::fs::remove_file(lock_path);
+    true
 }

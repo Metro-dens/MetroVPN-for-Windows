@@ -25,12 +25,19 @@ impl Drop for TempPingXrayGuard {
     }
 }
 
-fn find_two_free_ports() -> Option<(u16, u16)> {
+pub(crate) fn find_two_free_ports() -> Option<(u16, u16)> {
     let l1 = TcpListener::bind("127.0.0.1:0").ok()?;
     let p1 = l1.local_addr().ok()?.port();
     let l2 = TcpListener::bind("127.0.0.1:0").ok()?;
     let p2 = l2.local_addr().ok()?.port();
     Some((p1, p2))
+}
+
+fn is_tls_mode(tls_mode: &str) -> bool {
+    let m = tls_mode.trim();
+    m.eq_ignore_ascii_case("tls")
+        || m.eq_ignore_ascii_case("reality")
+        || m.eq_ignore_ascii_case("xtls")
 }
 
 async fn measure_http_204_ping(
@@ -41,10 +48,13 @@ async fn measure_http_204_ping(
     settings: &AppSettings,
 ) -> Option<u64> {
     let (socks_port, http_port) = find_two_free_ports()?;
-    let cert_pin = resolve_cert_pin_for_node(node, settings, None).await;
+    let mut ping_settings = settings.clone();
+    ping_settings.routing_mode = "global".to_string();
+
+    let cert_pin = resolve_cert_pin_for_node(node, &ping_settings, None).await;
     let cfg = build_xray_config_with_overrides(
         node,
-        settings,
+        &ping_settings,
         socks_port,
         http_port,
         false,
@@ -54,6 +64,7 @@ async fn measure_http_204_ping(
         },
     );
     let cfg_path = app_data_dir.join(format!("ping-{}.json", Uuid::new_v4().simple()));
+    let mut guard = TempPingXrayGuard(None, cfg_path.clone());
     let json = serde_json::to_string(&cfg).ok()?;
     std::fs::write(&cfg_path, json).ok()?;
 
@@ -69,8 +80,7 @@ async fn measure_http_204_ping(
     }
 
     let child = cmd.spawn().ok()?;
-    let guard_path = cfg_path.clone();
-    let mut guard = TempPingXrayGuard(Some(child), guard_path);
+    guard.0 = Some(child);
 
     // Wait up to 2500ms (accounting for Windows Defender cold scans) with early-exit bailout
     let mut ready = false;
@@ -114,7 +124,12 @@ async fn measure_http_204_ping(
 }
 
 async fn measure_tcp_tls_ping(address: &str, port: u16, sni: &str, use_tls_probe: bool) -> Option<u64> {
-    let target = format!("{address}:{port}");
+    let bare = address.trim().trim_start_matches('[').trim_end_matches(']');
+    let target = if bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    };
     let start = Instant::now();
 
     let mut stream = match tokio::time::timeout(
@@ -127,14 +142,17 @@ async fn measure_tcp_tls_ping(address: &str, port: u16, sni: &str, use_tls_probe
         _ => return None,
     };
 
-    if use_tls_probe && !sni.is_empty() {
-        let hello = build_minimal_client_hello(sni);
-        if tokio::time::timeout(Duration::from_millis(2000), stream.write_all(&hello))
-            .await
-            .is_ok()
-        {
-            let mut buf = [0u8; 5];
-            let _ = tokio::time::timeout(Duration::from_millis(2000), stream.read(&mut buf)).await;
+    let clean_sni = sni.trim();
+    if use_tls_probe && !clean_sni.is_empty() {
+        let hello = build_minimal_client_hello(clean_sni);
+        match tokio::time::timeout(Duration::from_millis(2000), stream.write_all(&hello)).await {
+            Ok(Ok(())) => {}
+            _ => return None,
+        }
+        let mut buf = [0u8; 5];
+        match tokio::time::timeout(Duration::from_millis(2000), stream.read(&mut buf)).await {
+            Ok(Ok(n)) if n >= 1 && buf[0] == 0x16 => {}
+            _ => return None,
         }
     }
 
@@ -200,11 +218,11 @@ pub async fn ping_server(
             let res_dir = resolve_resource_dir(&app);
             measure_http_204_ping(&xray_bin, &res_dir, &app_data_dir, &node, &settings).await
         } else {
-            let use_tls = node.tls_mode == "tls" || node.tls_mode == "reality";
+            let use_tls = is_tls_mode(&node.tls_mode);
             measure_tcp_tls_ping(&node.address, node.port, &node.sni, use_tls).await
         }
     } else {
-        let use_tls = node.tls_mode == "tls" || node.tls_mode == "reality";
+        let use_tls = is_tls_mode(&node.tls_mode);
         measure_tcp_tls_ping(&node.address, node.port, &node.sni, use_tls).await
     };
 
@@ -269,11 +287,11 @@ pub async fn ping_all_servers(
                 if let Some(bin) = &xbin {
                     measure_http_204_ping(bin, &rdir, &data_dir, &node, &st_copy).await
                 } else {
-                    let use_tls = node.tls_mode == "tls" || node.tls_mode == "reality";
+                    let use_tls = is_tls_mode(&node.tls_mode);
                     measure_tcp_tls_ping(&node.address, node.port, &node.sni, use_tls).await
                 }
             } else {
-                let use_tls = node.tls_mode == "tls" || node.tls_mode == "reality";
+                let use_tls = is_tls_mode(&node.tls_mode);
                 measure_tcp_tls_ping(&node.address, node.port, &node.sni, use_tls).await
             };
             PingResult {

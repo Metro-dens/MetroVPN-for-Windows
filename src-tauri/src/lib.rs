@@ -8,6 +8,7 @@ pub mod vpn_manager;
 pub mod xray_config;
 pub mod xray_stats;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use tauri::{
     menu::{Menu, MenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
@@ -16,13 +17,26 @@ use tauri::{
 use vpn_manager::{
     add_custom_windows_app, cancel_screen_snip, check_github_update, clear_logs,
     connect_internal, connect_server, decode_qr_image, delete_server, disconnect,
-    download_and_install_update, emit_status, finish_screen_snip, get_logs, get_settings,
-    get_snip_preview, get_status, import_subscription, import_uri, is_admin, list_servers,
-    quit_app, reconnect_active, refresh_local_ip, reset_settings, restart_as_admin,
-    scan_screen_qr, scan_windows_apps, start_screen_snip, sync_all_quotas,
+    disconnect_internal, download_and_install_update, emit_status, finish_screen_snip, get_logs,
+    get_settings, get_snip_preview, get_status, import_subscription, import_uri, is_admin,
+    list_servers, quit_app, reconnect_active, refresh_local_ip, reset_settings, restart_as_admin,
+    save_base64_png, scan_screen_qr, scan_windows_apps, start_screen_snip, sync_all_quotas,
     sync_all_quotas_internal, sync_node_quota, toggle_star, update_all_subscriptions,
     update_server, update_settings, verify_tunnel, AppState,
 };
+
+static EXIT_CLEANED: AtomicBool = AtomicBool::new(false);
+
+fn perform_exit_cleanup(app_handle: &tauri::AppHandle) {
+    if EXIT_CLEANED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    if let Some(state) = app_handle.try_state::<AppState>() {
+        state.cleanup_all();
+    }
+    let _ = app_handle.remove_tray_by_id("metrovpn-tray");
+    network_win::release_single_instance_mutex();
+}
 
 fn toggle_tray_flyout(app: &tauri::AppHandle) {
     let Some(tray_win) = app.get_webview_window("tray") else {
@@ -81,11 +95,11 @@ pub fn run() {
                 .unwrap_or_else(|_| std::env::temp_dir().join("Metrovpn"));
             let state = AppState::new(app_data_dir);
 
-            // Install panic hook so Windows System Proxy & child processes are always restored
+            // Install panic-safe hook so Windows System Proxy & TUN routes are restored without mutex deadlocks
             let panic_state = state.clone();
             let prev_hook = std::panic::take_hook();
             std::panic::set_hook(Box::new(move |info| {
-                panic_state.cleanup_all();
+                panic_state.cleanup_all_panic_safe();
                 prev_hook(info);
             }));
 
@@ -133,8 +147,7 @@ pub fn run() {
                     match event.id.as_ref() {
                         "open_app" => show_main_window(app),
                         "quit" => {
-                            state.cleanup_all();
-                            let _ = app.remove_tray_by_id("metrovpn-tray");
+                            perform_exit_cleanup(app);
                             app.exit(0);
                         }
                         "toggle_connect" => {
@@ -154,9 +167,7 @@ pub fn run() {
                                     )
                                 };
                                 if is_conn {
-                                    st_c.cleanup_all();
-                                    st_c.push_log(Some(&app_h), "Info", "Disconnected from Tray");
-                                    emit_status(&app_h, &st_c);
+                                    disconnect_internal(&app_h, &st_c, "Disconnected from Tray").await;
                                 } else if let Some(id) = node_id {
                                     let _ = connect_internal(app_h, st_c, id, mode).await;
                                 }
@@ -258,10 +269,9 @@ pub fn run() {
                             api.prevent_close();
                             let _ = window.hide();
                         } else {
-                            if let Some(st) = window.app_handle().try_state::<AppState>() {
-                                st.cleanup_all();
-                            }
-                            let _ = window.app_handle().remove_tray_by_id("metrovpn-tray");
+                            api.prevent_close();
+                            perform_exit_cleanup(window.app_handle());
+                            window.app_handle().exit(0);
                         }
                     }
                 }
@@ -273,12 +283,21 @@ pub fn run() {
                 "snip" => {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
+                        if let Some(st) = window.app_handle().try_state::<AppState>() {
+                            if let Ok(mut g) = st.inner.lock() {
+                                g.pending_snip = None;
+                            }
+                        }
                         let _ = window.hide();
                         if let Some(main_win) = window.app_handle().get_webview_window("main") {
                             let _ = main_win.show();
                             let _ = main_win.unminimize();
                             let _ = main_win.set_focus();
                         }
+                        use tauri::Emitter;
+                        let _ = window
+                            .app_handle()
+                            .emit("vpn://snip-cancelled", serde_json::json!({}));
                     }
                 }
                 _ => {}
@@ -289,6 +308,7 @@ pub fn run() {
             import_subscription,
             update_all_subscriptions,
             decode_qr_image,
+            save_base64_png,
             scan_screen_qr,
             start_screen_snip,
             get_snip_preview,
@@ -330,13 +350,8 @@ pub fn run() {
         .expect("error while building Metrovpn application");
 
     app.run(|app_handle, event| {
-        if matches!(event, RunEvent::ExitRequested { .. } | RunEvent::Exit) {
-            if let Some(state) = app_handle.try_state::<AppState>() {
-                state.cleanup_all();
-            }
-            if matches!(event, RunEvent::Exit) {
-                let _ = app_handle.remove_tray_by_id("metrovpn-tray");
-            }
+        if matches!(event, RunEvent::Exit) {
+            perform_exit_cleanup(app_handle);
         }
     });
 }

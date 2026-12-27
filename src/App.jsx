@@ -87,7 +87,7 @@ import ispMobitelImg from './assets/isp_mobitel.jpg';
 import metrovpnWordmark from './assets/metrovpn_wordmark.png';
 import metrovpnApkIcon from './assets/metrovpn_apk_icon.png';
 
-const APP_VERSION = '2.7.8';
+const APP_VERSION = '2.7.9';
 
 const OPEN_SOURCE_LICENSES = [
   {

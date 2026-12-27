@@ -1,10 +1,10 @@
 {
-  "versionCode": 278,
-  "versionName": "2.7.8",
-  "title": "Metrovpn v2.7.8 — Xray-core v26.12.22 Upgrade",
-  "message": "Upgrades bundled Xray-core (xray.exe + GeoIP/GeoSite) from v26.11.9 to v26.12.22, migrates VLESS, VMess, and Trojan outbound generators and raw JSON sanitizer to Xray v26.12.22's flat settings schema, and keeps full backward compatibility for importing legacy vnext/servers JSON profiles.",
-  "downloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.8/Metrovpn_2.7.8_x64-setup.exe",
-  "standaloneDownloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.8/Metrovpn-standalone-x64.exe",
-  "msiDownloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.8/Metrovpn_2.7.8_x64_en-US.msi",
+  "versionCode": 279,
+  "versionName": "2.7.9",
+  "title": "Metrovpn v2.7.9 — Stability, Security & Xray v26.12.22 Fixes",
+  "message": "Hardens TUN routing & crash recovery, fixes Admin Elevation Proxy fallback, Tray flyout error display & live server sync, native QR PNG export, Xray v26.12.22 mKCP finalmask / H2 / QUIC / H3 / Multiplex schema migration, auto-updater security checks, and parser/quota edge cases.",
+  "downloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.9/Metrovpn_2.7.9_x64-setup.exe",
+  "standaloneDownloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.9/Metrovpn-standalone-x64.exe",
+  "msiDownloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.9/Metrovpn_2.7.9_x64_en-US.msi",
   "mandatory": false
 }

@@ -1,5 +1,18 @@
 # Changelog
 
+## [v2.7.9] - 2026-12-27
+
+### Fixed & Hardened
+- **TUN Routing, Lifecycle & Crash Safety (`lib.rs`, `vpn_manager.rs`, `network_win.rs`):**
+  - Serialized concurrent connect attempts (`connect_lock` + `connect_generation`), added RAII `ChildGuard`, panic-safe cleanup, and startup TUN route lockfile recovery with safe rollback on gateway/pin failure.
+  - Migrated legacy `172.2*` proxy exceptions, added registry write rollback, re-acquired the single-instance mutex on UAC cancel, and ensured clean process exit when `close_to_tray` is disabled.
+- **Xray-core `v26.12.22` Full Schema & Parser Hardening (`xray_config.rs`, `parser.rs`):**
+  - Migrated legacy `h2`/`quic`/`h3` to `xhttp` (`stream-one`), `kcp` to `finalmask.udp` (`mkcp-legacy` with `wechat-video` → `wechat`), and mux to `settings.multiplex` — verified directly against `Xray-core v26.12.22`.
+  - Hardened JSON/VMess/Trojan parsers, literal `+` & SNI-clearing URI sync, Sri Lanka (`LK`) region detection, and QR decoding fallbacks.
+- **Security & Desktop UX (`vpn_manager.rs`, `App.jsx`, `tauriBridge.js`):**
+  - Restricted auto-updater repo allowlist & redirect policy, enforced SemVer prerelease ordering, verified SHA-256 before handoff, and prevented third-party UUID leaks in quota lookups.
+  - Fixed **Stay in Proxy Mode** in `AdminElevationModal`, **Connection Error** indicator & live server sync in the System Tray flyout, native **Save PNG** QR export (`save_base64_png`), **Clear** in `XrayLogsDrawer`, Enter-to-save in Edit Node, and `Escape` dismissal across modals.
+
 ## [v2.7.8] - 2026-12-25
 
 ### Upgraded & Migrated

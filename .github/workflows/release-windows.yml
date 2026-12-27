@@ -88,10 +88,10 @@ jobs:
             - **`Metrovpn-windows-x64-portable.zip`** — Portable folder archive with all binaries and third-party license notices side-by-side.
             - **`SHA256SUMS.txt`** — SHA-256 verification checksums (`Get-FileHash <file> -Algorithm SHA256`).
 
-            ### What's New in v2.7.8
-            - **Xray-core `v26.12.22` Core Upgrade:** Upgraded bundled `xray.exe`, `geoip.dat`, and `geosite.dat` from `v26.11.9` to `v26.12.22` to stay in sync with Metro Dens Singapore nodes.
-            - **Xray `v26.12.22` Flat Outbound Schema Migration:** Migrated VLESS, VMess, and Trojan outbound config generation and raw JSON outbound sanitization from removed `settings.vnext`/`settings.servers` arrays to Xray `v26.12.22`'s flat `settings` format while preserving legacy JSON import compatibility.
-            - **Automatic Standalone Core Refresh:** Standalone EXE automatically refreshes extracted core binaries in `%AppData%\site.metrodens.metrovpn\core\` on first launch.
+            ### What's New in v2.7.9
+            - **TUN & Lifecycle Stability:** Serialized connects, RAII child process guards, startup TUN route lockfile recovery, registry rollback, and clean exit when Minimize to Tray is disabled.
+            - **Full Xray-core `v26.12.22` Schema Compatibility:** Migrated legacy `h2`/`quic`/`h3` to `xhttp` (`stream-one`), `kcp` to `finalmask.udp` (`mkcp-legacy`), and mux to `settings.multiplex`, verified live against `Xray-core v26.12.22`.
+            - **Updater, Quota & UI Fixes:** Tightened auto-updater repo/redirect/SHA-256 checks, prevented third-party quota leaks, fixed **Stay in Proxy Mode** fallback, System Tray live sync & error status, native QR PNG save, and logs drawer clearing.
 
             > **SmartScreen Note:** If Windows Defender SmartScreen prompts on an unsigned build, verify the SHA-256 checksum against `SHA256SUMS.txt` and click **More info → Run anyway**.
           releaseDraft: true

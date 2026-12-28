@@ -1137,6 +1137,62 @@ mod win_impl {
                 .output();
         });
     }
+
+    /// Ensures Windows Defender Firewall permits inbound LAN traffic to the shared
+    /// HTTP and SOCKS5 (TCP + UDP) proxy ports so iOS, Android, Android TV, and other PCs
+    /// on the same Wi-Fi/Hotspot are not silently blocked by Windows Firewall.
+    pub fn ensure_lan_proxy_firewall_rules(socks_port: u16, http_port: u16) -> Result<(), String> {
+        if !is_elevated() {
+            return Err(
+                "Not running as Administrator — allow Metrovpn/xray.exe in Windows Defender Firewall if LAN devices cannot connect".into()
+            );
+        }
+        let rules = [
+            ("Metrovpn LAN HTTP Proxy", "TCP", http_port),
+            ("Metrovpn LAN SOCKS5 Proxy TCP", "TCP", socks_port),
+            ("Metrovpn LAN SOCKS5 Proxy UDP", "UDP", socks_port),
+        ];
+        for (rule_name, proto, port) in rules {
+            let check = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "show",
+                    "rule",
+                    &format!("name={rule_name}"),
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output();
+            let already_exists = check.map(|o| o.status.success()).unwrap_or(false);
+            if already_exists {
+                continue;
+            }
+            let port_arg = format!("localport={port}");
+            let proto_arg = format!("protocol={proto}");
+            let name_arg = format!("name={rule_name}");
+            let out = Command::new("netsh")
+                .args([
+                    "advfirewall",
+                    "firewall",
+                    "add",
+                    "rule",
+                    &name_arg,
+                    "dir=in",
+                    "action=allow",
+                    &proto_arg,
+                    &port_arg,
+                    "profile=private,public",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                .map_err(|e| format!("Failed to invoke netsh firewall: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                return Err(format!("Failed to add Windows Firewall rule '{rule_name}': {err}"));
+            }
+        }
+        Ok(())
+    }
 }
 
 #[cfg(not(windows))]
@@ -1215,14 +1271,19 @@ mod win_impl {
     }
 
     pub fn send_windows_connected_notification(_server_name: &str, _mode: &str) {}
+
+    pub fn ensure_lan_proxy_firewall_rules(_socks_port: u16, _http_port: u16) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 pub use win_impl::{
     acquire_single_instance_or_focus, capture_virtual_screen_rgba,
     capture_virtual_screen_with_bounds, configure_tun_interface, enable_system_proxy,
-    is_elevated, kill_stale_core_processes, launch_windows_update_handoff, relaunch_as_admin,
-    release_single_instance_mutex, restore_system_proxy, scan_installed_windows_apps,
-    send_windows_connected_notification, teardown_tun_routes, CREATE_NO_WINDOW,
+    ensure_lan_proxy_firewall_rules, is_elevated, kill_stale_core_processes,
+    launch_windows_update_handoff, relaunch_as_admin, release_single_instance_mutex,
+    restore_system_proxy, scan_installed_windows_apps, send_windows_connected_notification,
+    teardown_tun_routes, CREATE_NO_WINDOW,
 };
 
 pub fn backup_file_path(app_data_dir: &Path) -> std::path::PathBuf {

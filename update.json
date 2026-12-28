@@ -1,10 +1,10 @@
 {
-  "versionCode": 279,
-  "versionName": "2.7.9",
-  "title": "Metrovpn v2.7.9 — Stability, Security & Xray v26.12.22 Fixes",
-  "message": "Hardens TUN routing & crash recovery, fixes Admin Elevation Proxy fallback, Tray flyout error display & live server sync, native QR PNG export, Xray v26.12.22 mKCP finalmask / H2 / QUIC / H3 / Multiplex schema migration, auto-updater security checks, and parser/quota edge cases.",
-  "downloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.9/Metrovpn_2.7.9_x64-setup.exe",
-  "standaloneDownloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.9/Metrovpn-standalone-x64.exe",
-  "msiDownloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.9/Metrovpn_2.7.9_x64_en-US.msi",
+  "versionCode": 280,
+  "versionName": "2.7.10",
+  "title": "Metrovpn v2.7.10 — LAN Proxy Sharing Fixes (iOS / Windows / Android TV)",
+  "message": "Automatically opens Windows Defender Firewall inbound rules for LAN Proxy Sharing (HTTP :10809 & SOCKS5 TCP/UDP :10808), advertises real LAN IPv4 for SOCKS5 UDP relay in Proxy mode, and enables routeOnly sniffing on http-in so iOS, Android, Android TV, and Windows LAN clients connect reliably.",
+  "downloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.10/Metrovpn_2.7.10_x64-setup.exe",
+  "standaloneDownloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.10/Metrovpn-standalone-x64.exe",
+  "msiDownloadUrl": "https://github.com/Metro-dens/MetroVPN-for-Windows/releases/download/v2.7.10/Metrovpn_2.7.10_x64_en-US.msi",
   "mandatory": false
 }

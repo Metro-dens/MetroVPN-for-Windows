@@ -13,6 +13,9 @@ pub struct XrayBuildOverrides<'a> {
     /// Runtime-probed leaf certificate SHA-256 hex used in place of Xray 26.x's
     /// removed `"allowInsecure": true` option (`pinnedPeerCertSha256`).
     pub cert_pin_override: Option<&'a str>,
+    /// Active LAN IPv4 used for SOCKS5 UDP ASSOCIATE replies in Proxy + LAN Sharing mode
+    /// so Android TV / iOS / phones on LAN receive a routable UDP relay address.
+    pub lan_udp_ip_override: Option<&'a str>,
 }
 
 pub fn build_xray_config(
@@ -62,22 +65,32 @@ pub fn build_xray_config_with_overrides(
         json!({
             "enabled": true,
             "destOverride": ["http", "tls"],
-            "routeOnly": settings.sniffing_route_only
+            "routeOnly": settings.sniffing_route_only || settings.lan_proxy_sharing
         })
     } else {
         json!({ "enabled": false })
     };
 
-    let effective_udp = settings.udp_enabled || settings.system_mode.eq_ignore_ascii_case("TUN");
+    let is_tun_mode = settings.system_mode.eq_ignore_ascii_case("TUN");
+    let effective_udp = settings.udp_enabled || is_tun_mode;
     let mut socks_settings = json!({
         "auth": "noauth",
         "udp": effective_udp,
         "userLevel": 8
     });
     if effective_udp {
-        // Explicit UDP bind IP guarantees SOCKS5 UDP ASSOCIATE (used by tun2socks for DNS)
-        // returns a routable loopback address instead of 0.0.0.0 when LAN sharing is enabled.
-        socks_settings["ip"] = json!("127.0.0.1");
+        // In TUN mode, tun2socks connects via loopback so keep 127.0.0.1.
+        // In Proxy + LAN Sharing mode, advertise the active LAN IPv4 so LAN devices can relay UDP.
+        let udp_ip = if !is_tun_mode && settings.lan_proxy_sharing {
+            overrides
+                .lan_udp_ip_override
+                .map(str::trim)
+                .filter(|ip| !ip.is_empty() && *ip != "127.0.0.1")
+                .unwrap_or("127.0.0.1")
+        } else {
+            "127.0.0.1"
+        };
+        socks_settings["ip"] = json!(udp_ip);
     }
 
     let mut inbounds = vec![
@@ -1047,6 +1060,7 @@ mod tests {
             XrayBuildOverrides {
                 dial_ip_override: Some("185.100.10.20"),
                 cert_pin_override: None,
+                ..Default::default()
             },
         );
         let proxy = &cfg["outbounds"][0];
@@ -1075,6 +1089,7 @@ mod tests {
             XrayBuildOverrides {
                 dial_ip_override: None,
                 cert_pin_override: Some("abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789"),
+                ..Default::default()
             },
         );
         let tls = &cfg["outbounds"][0]["streamSettings"]["tlsSettings"];
@@ -1192,6 +1207,7 @@ mod tests {
             XrayBuildOverrides {
                 dial_ip_override: Some("172.236.133.252"),
                 cert_pin_override: Some("deadbeef"),
+                ..Default::default()
             },
             true,
         );
@@ -1237,7 +1253,7 @@ mod tests {
                     s.tun_exclude_cidrs = "1.2.3.4/24, 8.8.8.8".into();
                     s
                 },
-                XrayBuildOverrides { dial_ip_override: Some("172.236.133.252"), cert_pin_override: None },
+                XrayBuildOverrides { dial_ip_override: Some("172.236.133.252"), cert_pin_override: None, ..Default::default() },
             ),
             (
                 "vless_ws_tls_cert_pin_mux",

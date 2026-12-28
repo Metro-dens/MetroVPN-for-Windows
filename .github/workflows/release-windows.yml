@@ -88,10 +88,9 @@ jobs:
             - **`Metrovpn-windows-x64-portable.zip`** — Portable folder archive with all binaries and third-party license notices side-by-side.
             - **`SHA256SUMS.txt`** — SHA-256 verification checksums (`Get-FileHash <file> -Algorithm SHA256`).
 
-            ### What's New in v2.7.9
-            - **TUN & Lifecycle Stability:** Serialized connects, RAII child process guards, startup TUN route lockfile recovery, registry rollback, and clean exit when Minimize to Tray is disabled.
-            - **Full Xray-core `v26.12.22` Schema Compatibility:** Migrated legacy `h2`/`quic`/`h3` to `xhttp` (`stream-one`), `kcp` to `finalmask.udp` (`mkcp-legacy`), and mux to `settings.multiplex`, verified live against `Xray-core v26.12.22`.
-            - **Updater, Quota & UI Fixes:** Tightened auto-updater repo/redirect/SHA-256 checks, prevented third-party quota leaks, fixed **Stay in Proxy Mode** fallback, System Tray live sync & error status, native QR PNG save, and logs drawer clearing.
+            ### What's New in v2.7.10
+            - **LAN Proxy Sharing Fixes (iOS / Android / Android TV / Windows):** Automatically configures Windows Defender Firewall inbound rules for HTTP `:10809` & SOCKS5 TCP/UDP `:10808` when elevated, advertises real LAN IPv4 for SOCKS5 UDP relay in Proxy mode, and sets `routeOnly: true` on `http-in` sniffing for clean `CONNECT` tunneling across all devices.
+            - Includes all `v2.7.9` TUN routing recovery, Xray-core `v26.12.22` schema, updater security, and desktop UI fixes.
 
             > **SmartScreen Note:** If Windows Defender SmartScreen prompts on an unsigned build, verify the SHA-256 checksum against `SHA256SUMS.txt` and click **More info → Run anyway**.
           releaseDraft: true

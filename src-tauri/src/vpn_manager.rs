@@ -5,8 +5,9 @@ use crate::models::{
 };
 use crate::network_win::{
     backup_file_path, capture_virtual_screen_rgba, capture_virtual_screen_with_bounds,
-    clear_tun_routes_lock, configure_tun_interface, enable_system_proxy, get_active_lan_ipv4,
-    is_elevated, launch_windows_update_handoff, recover_tun_routes_lock, relaunch_as_admin,
+    clear_tun_routes_lock, configure_tun_interface, enable_system_proxy,
+    ensure_lan_proxy_firewall_rules, get_active_lan_ipv4, is_elevated,
+    launch_windows_update_handoff, recover_tun_routes_lock, relaunch_as_admin,
     release_single_instance_mutex, restore_system_proxy, save_tun_routes_lock,
     scan_installed_windows_apps, send_windows_connected_notification, teardown_tun_routes,
     tun_routes_file_path,
@@ -727,6 +728,12 @@ pub async fn connect_internal(
         return Err("Connection cancelled".into());
     }
 
+    let lan_udp_ip = if settings.lan_proxy_sharing {
+        Some(get_active_lan_ipv4())
+    } else {
+        None
+    };
+
     // Build and write runtime Xray config.json
     let mut runtime_cfg = build_xray_config_with_overrides(
         &node,
@@ -737,6 +744,7 @@ pub async fn connect_internal(
         XrayBuildOverrides {
             dial_ip_override,
             cert_pin_override: cert_pin_override.as_deref(),
+            lan_udp_ip_override: lan_udp_ip.as_deref(),
         },
     );
 
@@ -994,12 +1002,34 @@ pub async fn connect_internal(
     }
 
     if settings.lan_proxy_sharing {
-        let lan_ip = get_active_lan_ipv4();
-        state.push_log(
-            Some(&app),
-            "Info",
-            &format!("LAN Proxy Sharing bound to {lan_ip}:{socks_port} (SOCKS5) / :{http_port} (HTTP)"),
-        );
+        let lan_ip = lan_udp_ip.unwrap_or_else(get_active_lan_ipv4);
+        let fw_res = tokio::task::spawn_blocking(move || {
+            ensure_lan_proxy_firewall_rules(socks_port, http_port)
+        })
+        .await;
+        match fw_res {
+            Ok(Ok(())) => {
+                state.push_log(
+                    Some(&app),
+                    "Info",
+                    &format!("LAN Proxy Sharing bound to {lan_ip}:{socks_port} (SOCKS5) / :{http_port} (HTTP) — Windows Firewall allowed"),
+                );
+            }
+            Ok(Err(warn_msg)) => {
+                state.push_log(
+                    Some(&app),
+                    "Warning",
+                    &format!("LAN Proxy Sharing bound to {lan_ip}:{socks_port} (SOCKS5) / :{http_port} (HTTP) — {warn_msg}"),
+                );
+            }
+            Err(_) => {
+                state.push_log(
+                    Some(&app),
+                    "Info",
+                    &format!("LAN Proxy Sharing bound to {lan_ip}:{socks_port} (SOCKS5) / :{http_port} (HTTP)"),
+                );
+            }
+        }
     }
 
     let gen = {

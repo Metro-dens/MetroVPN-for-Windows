@@ -61,6 +61,7 @@ async fn measure_http_204_ping(
         XrayBuildOverrides {
             dial_ip_override: None,
             cert_pin_override: cert_pin.as_deref(),
+            ..Default::default()
         },
     );
     let cfg_path = app_data_dir.join(format!("ping-{}.json", Uuid::new_v4().simple()));

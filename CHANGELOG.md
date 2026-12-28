@@ -1,5 +1,13 @@
 # Changelog
 
+## [v2.7.10] - 2026-12-28
+
+### Fixed
+- **LAN Proxy Sharing for iOS, Android, Android TV & Windows Clients (`network_win.rs`, `vpn_manager.rs`, `xray_config.rs`):**
+  - Automatically opens Windows Defender Firewall inbound rules (`Metrovpn LAN HTTP Proxy` TCP `:10809`, `Metrovpn LAN SOCKS5 Proxy TCP/UDP` `:10808`) when elevated so LAN devices are no longer silently blocked by Windows Firewall.
+  - Advertises the host PC's active LAN IPv4 in SOCKS5 UDP ASSOCIATE replies (`lan_udp_ip_override`) in Proxy + LAN Sharing mode so Android TV / iOS / phone clients can relay UDP traffic.
+  - Enables `routeOnly: true` on `http-in` sniffing when LAN Proxy Sharing is active so non-HTTP `CONNECT` tunnels from iOS, macOS, Windows, and Android TV pass through cleanly.
+
 ## [v2.7.9] - 2026-12-27
 
 ### Fixed & Hardened

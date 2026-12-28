@@ -149,6 +149,7 @@ pub async fn run_speed_test(
             XrayBuildOverrides {
                 dial_ip_override: None,
                 cert_pin_override: cert_pin.as_deref(),
+                ..Default::default()
             },
         );
         let cfg_path = app_data_dir.join(format!("speedtest-{}.json", Uuid::new_v4().simple()));
